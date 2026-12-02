@@ -14,7 +14,7 @@ from timesfm3 import TimesFM3Forecaster
 CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_homec_weather_HomeC.csv"
 TIMESTAMP_COL = "Time1"          # Set to None if CSV has no date/time column
 USE_FINETUNED = False
-FINETUNED_DIR = "./timesfm3_multivariate_full"
+FINETUNED_DIR = "/home/david/Public/timesfm3_multivariate_full"
 BASE_MODEL = "google/timesfm-3.0-pytorch"
 CONTEXT_LEN = 2048
 HORIZON = 128
