@@ -118,14 +118,19 @@ def update_running_stats(
   Returns:
     Tuple of (new_n, new_mu, new_sigma), each of shape (b, v).
   """
+  # Divisions and square roots below are written so that the unselected
+  # branch of each torch.where never sees 0/0 or sqrt(0). Forward values are
+  # unchanged, but gradients stay finite when this runs on model outputs
+  # (e.g. CPM RevIN refinement during training) with empty or flat patches.
   is_legit = ~mask
   is_legit_f = is_legit.float()
   inc_n = is_legit_f.sum(dim=-1)
+  inc_n_safe = torch.where(inc_n == 0, torch.ones_like(inc_n), inc_n)
 
   # mean of valid elements in patch
   x_masked = torch.where(is_legit, x, torch.zeros_like(x))
   inc_sum = x_masked.sum(dim=-1)
-  inc_mu = torch.where(inc_n == 0, torch.zeros_like(inc_sum), inc_sum / inc_n)
+  inc_mu = torch.where(inc_n == 0, torch.zeros_like(inc_sum), inc_sum / inc_n_safe)
 
   # std of valid elements in patch
   x_diff_sq = torch.where(
@@ -134,17 +139,18 @@ def update_running_stats(
   inc_var = torch.where(
     inc_n == 0,
     torch.zeros_like(inc_sum),
-    x_diff_sq.sum(dim=-1) / inc_n,
+    x_diff_sq.sum(dim=-1) / inc_n_safe,
   )
-  inc_sigma = torch.sqrt(inc_var)
+  inc_sigma = _safe_sqrt(inc_var)
 
   new_n = n + inc_n
+  new_n_safe = torch.where(new_n == 0, torch.ones_like(new_n), new_n)
   new_mu = torch.where(
     new_n == 0,
     torch.zeros_like(mu),
-    (n * mu + inc_mu * inc_n) / new_n,
+    (n * mu + inc_mu * inc_n) / new_n_safe,
   )
-  new_sigma = torch.sqrt(
+  new_sigma = _safe_sqrt(
     torch.where(
       new_n == 0,
       torch.zeros_like(sigma),
@@ -154,10 +160,16 @@ def update_running_stats(
         + n * (mu - new_mu) * (mu - new_mu)
         + inc_n * (inc_mu - new_mu) * (inc_mu - new_mu)
       )
-      / new_n,
+      / new_n_safe,
     )
   )
   return new_n, new_mu, new_sigma
+
+
+def _safe_sqrt(v: torch.Tensor) -> torch.Tensor:
+  """sqrt(v) for v >= 0 whose gradient is 0 (not inf/NaN) where v == 0."""
+  pos = v > 0
+  return torch.where(pos, torch.sqrt(torch.where(pos, v, torch.ones_like(v))), torch.zeros_like(v))
 
 
 def get_running_stats(
