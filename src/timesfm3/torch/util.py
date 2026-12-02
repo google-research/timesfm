@@ -135,7 +135,10 @@ def update_running_stats(
   new_n = n + inc_n
   safe_new_n = new_n.clamp_min(1.0)
   new_mu = (n * mu + inc_sum) / safe_new_n
-  new_sigma = torch.sqrt(
+  # _safe_sqrt: a zero variance (e.g. solar generation at night) must give a
+  # zero gradient, not inf/NaN, when this runs on model outputs in the CPM
+  # RevIN refinement during training. Forward values are unchanged.
+  new_sigma = _safe_sqrt(
     (
       n * sigma.square()
       + inc_n * inc_var
@@ -144,6 +147,14 @@ def update_running_stats(
     ) / safe_new_n
   )
   return new_n, new_mu, new_sigma
+
+
+def _safe_sqrt(v: torch.Tensor) -> torch.Tensor:
+  """sqrt(v) for v >= 0 whose gradient is 0 (not inf/NaN) where v == 0."""
+  pos = v > 0
+  return torch.where(
+    pos, torch.sqrt(torch.where(pos, v, torch.ones_like(v))), torch.zeros_like(v)
+  )
 
 
 def get_running_stats(
