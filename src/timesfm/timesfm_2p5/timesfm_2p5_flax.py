@@ -364,9 +364,15 @@ def _before_model_decode(fc, inputs, masks):
     is_positive = None
 
   if fc.normalize_inputs:
-    mu = jnp.mean(inputs, axis=-1, keepdims=True)
-    sigma = jnp.std(inputs, axis=-1, keepdims=True)
-    inputs = revin(inputs, mu, sigma, reverse=False)
+    # Compute statistics at a bounded scale to avoid float32 overflow.
+    magnitude = jnp.maximum(jnp.max(jnp.abs(inputs), axis=-1, keepdims=True), 1.0)
+    scaled_inputs = inputs / magnitude
+    mu = jnp.mean(scaled_inputs, axis=-1, keepdims=True) * magnitude
+    sigma = jnp.std(scaled_inputs, axis=-1, keepdims=True) * magnitude
+    # Normalize without revin: its tolerance would leave series with
+    # sigma < 1e-6 unscaled. Only a constant series keeps sigma = 1.
+    sigma = jnp.where(sigma > 0, sigma, 1.0)
+    inputs = (inputs - mu) / sigma
   else:
     mu, sigma = None, None
 
@@ -432,7 +438,7 @@ def _after_model_decode(
     full_forecast = _fix_quantile_crossing_fn(full_forecast)
 
   if fc.normalize_inputs:
-    full_forecast = revin(full_forecast, mu, sigma, reverse=True)
+    full_forecast = full_forecast * sigma[..., None] + mu[..., None]
 
   if is_positive is not None:
     full_forecast = jnp.where(
