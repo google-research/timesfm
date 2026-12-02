@@ -237,11 +237,17 @@ def revin(
     sigma = sigma.unsqueeze(-1).unsqueeze(-1)
   else:
     raise ValueError(f"Unsupported shapes for x and mu: {x.shape}, {mu.shape}.")
-  safe_sigma = _make_safe_for_division(sigma)
   if reverse:
-    return x * safe_sigma + mu
+    # Denormalize with the raw sigma. Local revert of upstream PR #528, which
+    # used the division guard (sigma -> 1.0 when sigma < _TOLERANCE) here too.
+    # For a series that is flat just before the forecast, that adds the model's
+    # normalized output in the data's raw units, so the forecast depends on the
+    # units (e.g. +-1 kW jumps on a ~0.001 kW circuit). On the HomeC backtest,
+    # where 25% of windows end flat, it raised base-model scaled MAE from
+    # 0.3873 to 0.4061. With raw sigma, a flat series forecasts flat at mu.
+    return x * sigma + mu
   else:
-    return (x - mu) / safe_sigma
+    return (x - mu) / _make_safe_for_division(sigma)
 
 
 def get_output_patch_via_roll(
