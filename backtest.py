@@ -21,6 +21,8 @@ NUM_ORIGINS = 40
 CHUNK = 8
 QUANTILES = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
 OUTPUT_CSV = "backtest_results.csv"
+PREDICTIONS_NPZ = "backtest_predictions.npz"
+CONTEXT_TAIL = 384       # History steps saved before each window, for plotting
 
 
 def load_data() -> tuple[np.ndarray, list[str]]:
@@ -55,7 +57,15 @@ def main():
     scale = np.abs(actual).mean(axis=(0, 2)) + 1e-8
 
     results = {}
-    naive = np.repeat(np.stack([c[:, -1:] for c in contexts]), HORIZON, axis=2)
+    # Raw series and predictions, for plotting actual vs predicted (plot_predictions.py)
+    saved = {
+        "origins": origins,
+        "columns": np.array(columns),
+        "context_tail": np.stack([c[:, -CONTEXT_TAIL:] for c in contexts]),  # (W, V, tail)
+        "actual": actual,
+        "quantile_levels": QUANTILES,
+    }
+    naive =np.repeat(np.stack([c[:, -1:] for c in contexts]), HORIZON, axis=2)
     results["naive MAE"] = np.abs(naive - actual).mean(axis=(0, 2)) / scale
 
     for name, path in MODELS.items():
@@ -70,6 +80,8 @@ def main():
         points, quants = np.stack(points), np.stack(quants)
         results[f"{name} MAE"] = np.abs(points - actual).mean(axis=(0, 2)) / scale
         results[f"{name} pinball"] = pinball(quants, actual) / scale
+        saved[f"{name}_point"] = points
+        saved[f"{name}_quantiles"] = quants
         print(f"Scored {name} model ({path}).")
         del forecaster
         gc.collect()
@@ -78,6 +90,7 @@ def main():
     table = pd.DataFrame(results, index=columns)
     table.index.name = "variate"
     table.to_csv(OUTPUT_CSV)
+    np.savez_compressed(PREDICTIONS_NPZ, **saved)
 
     print("\nScaled error averaged over all variates (lower is better):")
     print(table.mean().round(4).to_string())
