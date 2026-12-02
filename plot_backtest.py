@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 RESULTS_CSV = "backtest_results.csv"
-OUT_DIR = Path("/home/david/Public/backtest_plots")
+OUT_DIR = Path("backtest_plots")
 
 # Reference categorical palette (slots 1-2) plus a neutral for the naive baseline.
 COLORS = {"naive": "#a3a29b", "base": "#2a78d6", "fine-tuned": "#eb6834"}
