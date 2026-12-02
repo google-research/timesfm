@@ -4,6 +4,7 @@
 # Handling missing values (NaN). TimesFM 3.0's internal patching expects clean floating-point tensors during training. Forward-fill or interpolate missing timestamps in your (num_variates, total_timesteps) array before passing it to MultivariateTimeSeriesDataset.
 import math
 import os
+import re
 import time
 import numpy as np
 import pandas as pd
@@ -16,8 +17,19 @@ from timesfm3 import TimesFM3Torch
 # 1. Configuration (Full Fine-Tuning on RTX 5090)
 # ==========================================
 MODEL_ID = "google/timesfm-3.0-pytorch"
-CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_homec_weather_HomeC.csv"  # <<<< 32 cols, 509310 rows.
-TIMESTAMP_COL = "Time1"               #<<<< Set to None if CSV has no date/time column
+CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_opsd_timeseries_opsd_time_series_15min.csv"  # <<<<
+TIMESTAMP_COL = "utc_timestamp"               #<<<< Set to None if CSV has no date/time column
+# Regexes for columns to leave out (TimesFM 3 takes at most 32 variates). For OPSD
+# this drops derived series and keeps the 31 measured ones: ENTSO-E load forecasts,
+# DE capacity/profile columns, total wind (= onshore + offshore) and the DE_LU
+# duplicates of DE. Set to [] to keep every numeric column.
+DROP_COLUMN_PATTERNS = [
+    r"_load_forecast_",
+    r"_capacity$",
+    r"_profile$",
+    r"_wind_generation_actual$",
+    r"^DE_LU_",
+]
 
 CONTEXT_LEN = 2048       # Must be a multiple of 32
 HORIZON = 512            # Must be a multiple of 64
@@ -28,7 +40,7 @@ TRAIN_STRIDE = 16        # Step between training windows; 1 = every window (~16x
 LR = 1e-5                # Lower LR for full fine-tuning stability
 WEIGHT_DECAY = 1e-2
 GRAD_CLIP = 1.0
-SAVE_DIR = "./timesfm3_multivariate_full"
+SAVE_DIR = "./timesfm3_opsd_full"     # Separate from the HomeC checkpoint (timesfm3_multivariate_full)
 
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 LOG_EVERY = 100          # Print training progress every N steps
@@ -51,6 +63,10 @@ def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> np
 
     # Keep only numeric columns and fill any missing values cleanly
     df = df.select_dtypes(include=[np.number])
+    dropped = [c for c in df.columns if any(re.search(p, c) for p in DROP_COLUMN_PATTERNS)]
+    if dropped:
+        df = df.drop(columns=dropped)
+        print(f"Dropped {len(dropped)} columns matching DROP_COLUMN_PATTERNS.")
     df = df.interpolate(method="linear", limit_direction="both").ffill().bfill()
 
     num_variates = df.shape[1]
