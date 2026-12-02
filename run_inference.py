@@ -1,7 +1,8 @@
 # run_inference.py
 # Multivariate forecast with TimesFM 3.0 on the GPU.
-# Uses the fine-tuned checkpoint from MV_training.py when it exists,
-# otherwise falls back to the pretrained base model.
+# Uses the pretrained base model by default. Set USE_FINETUNED = True to use the
+# checkpoint from MV_training.py instead (backtest.py found it no more accurate
+# than the base model on this dataset: scaled MAE 0.385 vs 0.387).
 import os
 
 import numpy as np
@@ -12,6 +13,7 @@ from timesfm3 import TimesFM3Forecaster
 # Same data and preprocessing as MV_training.py
 CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_homec_weather_HomeC.csv"
 TIMESTAMP_COL = "Time1"          # Set to None if CSV has no date/time column
+USE_FINETUNED = False
 FINETUNED_DIR = "./timesfm3_multivariate_full"
 BASE_MODEL = "google/timesfm-3.0-pytorch"
 CONTEXT_LEN = 2048
@@ -34,10 +36,12 @@ def load_context(csv_path: str, timestamp_col: str | None) -> tuple[np.ndarray, 
 def main():
     torch.set_float32_matmul_precision("high")
 
-    has_finetuned = os.path.isfile(os.path.join(FINETUNED_DIR, "config.json"))
-    checkpoint = FINETUNED_DIR if has_finetuned else BASE_MODEL
-    if not has_finetuned:
-        print(f"No fine-tuned checkpoint in {FINETUNED_DIR}; using base model {BASE_MODEL}.")
+    checkpoint = BASE_MODEL
+    if USE_FINETUNED:
+        if os.path.isfile(os.path.join(FINETUNED_DIR, "config.json")):
+            checkpoint = FINETUNED_DIR
+        else:
+            print(f"No fine-tuned checkpoint in {FINETUNED_DIR}; using base model {BASE_MODEL}.")
 
     forecaster = TimesFM3Forecaster.from_pretrained(checkpoint)  # picks CUDA automatically
     print(f"Model loaded from {checkpoint} on {forecaster.device}.")
