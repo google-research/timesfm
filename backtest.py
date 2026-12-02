@@ -2,35 +2,56 @@
 # Compare the fine-tuned TimesFM 3 checkpoint against the base model (and a
 # naive last-value baseline) on held-out windows from the last 15% of the data,
 # the same region MV_training.py used for validation (never trained on).
+#
+# Usage: python backtest.py [--dataset homec|opsd]   (default: homec)
+import argparse
 import gc
+import re
 
 import numpy as np
 import pandas as pd
 import torch
 from timesfm3 import TimesFM3Forecaster
 
-CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_homec_weather_HomeC.csv"
-TIMESTAMP_COL = "Time1"
-MODELS = {
-    "fine-tuned": "/home/david/Public/timesfm3_multivariate_full",
-    "base": "google/timesfm-3.0-pytorch",
+SOURCE_DIR = "/home/david/Documents/source.csv.files"
+BASE_MODEL = "google/timesfm-3.0-pytorch"
+# Per-dataset settings; drop_patterns must match what MV_training.py used.
+DATASETS = {
+    "homec": {
+        "csv": f"{SOURCE_DIR}/DATASET-root_homec_weather_HomeC.csv",
+        "timestamp_col": "Time1",
+        "drop_patterns": [],
+        "fine_tuned": "/home/david/Public/timesfm3_multivariate_full",
+        "results_csv": "backtest_results.csv",
+        "predictions_npz": "backtest_predictions.npz",
+    },
+    "opsd": {
+        "csv": f"{SOURCE_DIR}/DATASET-root_opsd_timeseries_opsd_time_series_15min.csv",
+        "timestamp_col": "utc_timestamp",
+        "drop_patterns": [r"_load_forecast_", r"_capacity$", r"_profile$",
+                          r"_wind_generation_actual$", r"^DE_LU_"],
+        "fine_tuned": "./timesfm3_opsd_full",
+        "results_csv": "backtest_results_opsd.csv",
+        "predictions_npz": "backtest_predictions_opsd.npz",
+    },
 }
 CONTEXT_LEN = 2048
 HORIZON = 128
 NUM_ORIGINS = 40
 CHUNK = 8
 QUANTILES = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
-OUTPUT_CSV = "backtest_results.csv"
-PREDICTIONS_NPZ = "backtest_predictions.npz"
 CONTEXT_TAIL = 384       # History steps saved before each window, for plotting
 
 
-def load_data() -> tuple[np.ndarray, list[str]]:
+def load_data(cfg: dict) -> tuple[np.ndarray, list[str]]:
     """Same preprocessing as MV_training.py; returns (num_variates, total_steps)."""
-    df = pd.read_csv(CSV_PATH, low_memory=False)
-    if TIMESTAMP_COL in df.columns:
-        df = df.sort_values(by=TIMESTAMP_COL).drop(columns=[TIMESTAMP_COL])
+    df = pd.read_csv(cfg["csv"], low_memory=False)
+    ts = cfg["timestamp_col"]
+    if ts in df.columns:
+        df = df.sort_values(by=ts).drop(columns=[ts])
     df = df.select_dtypes(include=[np.number])
+    df = df.drop(columns=[c for c in df.columns
+                          if any(re.search(p, c) for p in cfg["drop_patterns"])])
     df = df.interpolate(method="linear", limit_direction="both").ffill().bfill()
     return df.to_numpy(dtype=np.float32).T, list(df.columns)
 
@@ -43,7 +64,12 @@ def pinball(q_pred: np.ndarray, actual: np.ndarray) -> np.ndarray:
 
 
 def main():
-    data, columns = load_data()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", choices=sorted(DATASETS), default="homec")
+    cfg = DATASETS[parser.parse_args().dataset]
+    models = {"fine-tuned": cfg["fine_tuned"], "base": BASE_MODEL}
+
+    data, columns = load_data(cfg)
     total = data.shape[1]
     split = int(total * 0.85)
     origins = np.linspace(split + CONTEXT_LEN, total - HORIZON, NUM_ORIGINS).astype(int)
@@ -65,10 +91,10 @@ def main():
         "actual": actual,
         "quantile_levels": QUANTILES,
     }
-    naive =np.repeat(np.stack([c[:, -1:] for c in contexts]), HORIZON, axis=2)
+    naive = np.repeat(np.stack([c[:, -1:] for c in contexts]), HORIZON, axis=2)
     results["naive MAE"] = np.abs(naive - actual).mean(axis=(0, 2)) / scale
 
-    for name, path in MODELS.items():
+    for name, path in models.items():
         forecaster = TimesFM3Forecaster.from_pretrained(path)
         points, quants = [], []
         for i in range(0, len(contexts), CHUNK):
@@ -89,8 +115,8 @@ def main():
 
     table = pd.DataFrame(results, index=columns)
     table.index.name = "variate"
-    table.to_csv(OUTPUT_CSV)
-    np.savez_compressed(PREDICTIONS_NPZ, **saved)
+    table.to_csv(cfg["results_csv"])
+    np.savez_compressed(cfg["predictions_npz"], **saved)
 
     print("\nScaled error averaged over all variates (lower is better):")
     print(table.mean().round(4).to_string())
@@ -98,7 +124,8 @@ def main():
     print(f"\nFine-tuned beats base on MAE for {wins}/{len(table)} variates.")
     print("\nPer-variate scaled MAE:")
     print(table[["naive MAE", "base MAE", "fine-tuned MAE"]].round(3).to_string())
-    print(f"\nSaved per-variate results to {OUTPUT_CSV}")
+    print(f"\nSaved per-variate results to {cfg['results_csv']} "
+          f"and predictions to {cfg['predictions_npz']}")
 
 
 if __name__ == "__main__":

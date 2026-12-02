@@ -4,6 +4,7 @@
 # windows as small multiples: recent history, the actual values in the
 # forecast window, the base and fine-tuned point forecasts, and the base
 # model's 10-90% prediction interval.
+import argparse
 import re
 from pathlib import Path
 
@@ -41,7 +42,12 @@ def style_axis(ax):
 
 
 def main():
-    d = np.load(PREDICTIONS_NPZ)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", default=PREDICTIONS_NPZ, help="predictions .npz from backtest.py")
+    parser.add_argument("--out-dir", default=str(OUT_DIR), help="folder for the PNGs")
+    args = parser.parse_args()
+    out_dir = Path(args.out_dir)
+    d = np.load(args.input)
     columns = [str(c) for c in d["columns"]]
     origins, tail, actual = d["origins"], d["context_tail"], d["actual"]
     levels = d["quantile_levels"]
@@ -53,7 +59,7 @@ def main():
     horizon = actual.shape[2]
     hist_x = np.arange(-HISTORY_SHOWN, 0)
     fut_x = np.arange(horizon)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     for v, name in enumerate(columns):
         fig, axes = plt.subplots(2, 2, figsize=(11, 6.4), sharex=True)
@@ -88,9 +94,9 @@ def main():
                      color=INK, fontweight="bold")
         fig.tight_layout(rect=(0, 0, 1, 0.9))
         fname = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
-        fig.savefig(OUT_DIR / f"{fname}.png", dpi=140, facecolor=SURFACE)
+        fig.savefig(out_dir / f"{fname}.png", dpi=140, facecolor=SURFACE)
         plt.close(fig)
-    print(f"Saved {len(columns)} plots to {OUT_DIR}")
+    print(f"Saved {len(columns)} plots to {out_dir}")
 
 
 if __name__ == "__main__":

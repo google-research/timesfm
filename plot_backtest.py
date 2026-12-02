@@ -2,6 +2,7 @@
 # One PNG per variate from backtest_results.csv (written by backtest.py):
 # left panel = scaled MAE for naive / base / fine-tuned, right panel = scaled
 # pinball loss for base / fine-tuned. Lower is better in both.
+import argparse
 import re
 from pathlib import Path
 
@@ -55,8 +56,13 @@ def verdict(base, fine):
 
 
 def main():
-    df = pd.read_csv(RESULTS_CSV, index_col="variate")
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", default=RESULTS_CSV, help="results CSV from backtest.py")
+    parser.add_argument("--out-dir", default=str(OUT_DIR), help="folder for the PNGs")
+    args = parser.parse_args()
+    out_dir = Path(args.out_dir)
+    df = pd.read_csv(args.input, index_col="variate")
+    out_dir.mkdir(parents=True, exist_ok=True)
     for variate, r in df.iterrows():
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.6),
                                        gridspec_kw={"width_ratios": [3, 2]})
@@ -73,9 +79,9 @@ def main():
                  "variate's mean absolute value", fontsize=8.5, color=INK_2)
         fig.tight_layout(rect=(0, 0, 1, 0.9))
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(variate))
-        fig.savefig(OUT_DIR / f"{name}.png", dpi=150, facecolor=SURFACE)
+        fig.savefig(out_dir / f"{name}.png", dpi=150, facecolor=SURFACE)
         plt.close(fig)
-    print(f"Saved {len(df)} plots to {OUT_DIR}")
+    print(f"Saved {len(df)} plots to {out_dir}")
 
 
 if __name__ == "__main__":
