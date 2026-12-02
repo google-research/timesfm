@@ -17,30 +17,36 @@ from timesfm3 import TimesFM3Torch
 # 1. Configuration (Full Fine-Tuning on RTX 5090)
 # ==========================================
 MODEL_ID = "google/timesfm-3.0-pytorch"
-CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_opsd_timeseries_opsd_time_series_15min.csv"  # <<<<
+CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_opsd_household_1min_singleindex.csv"  # <<<<
 TIMESTAMP_COL = "utc_timestamp"               #<<<< Set to None if CSV has no date/time column
-# Regexes for columns to leave out (TimesFM 3 takes at most 32 variates). For OPSD
-# this drops derived series and keeps the 31 measured ones: ENTSO-E load forecasts,
-# DE capacity/profile columns, total wind (= onshore + offshore) and the DE_LU
-# duplicates of DE. Set to [] to keep every numeric column.
-DROP_COLUMN_PATTERNS = [
-    r"_load_forecast_",
-    r"_capacity$",
-    r"_profile$",
-    r"_wind_generation_actual$",
-    r"^DE_LU_",
-]
+# TimesFM 3 takes at most 32 variates. If KEEP_COLUMN_PATTERNS is non-empty, only
+# numeric columns matching one of its regexes are kept; then any column matching
+# DROP_COLUMN_PATTERNS is removed. Household 1-min data: keep each site's grid
+# import/export and PV meters, dropping individual appliances and the two public
+# buildings, whose meters only recorded for a few months (21 of 68 columns).
+# (OPSD 15-min used DROP_COLUMN_PATTERNS = [r"_load_forecast_", r"_capacity$",
+#  r"_profile$", r"_wind_generation_actual$", r"^DE_LU_"] with no keep list.)
+KEEP_COLUMN_PATTERNS = [r"_grid_import$", r"_grid_export$", r"_pv(_|$)"]
+DROP_COLUMN_PATTERNS = [r"^DE_KN_public"]
+# Keep only rows in [DATE_START, DATE_END) (UTC; None = no limit). Most household
+# meters only overlap from 2016-02-29 to 2017-03-06; outside that, most read zero.
+DATE_START = "2016-03-01"
+DATE_END = "2017-03-01"
+# The household columns are cumulative kWh meter readings (0 before a meter was
+# installed). True converts them to energy per step (consecutive differences),
+# treating the leading zeros as "no data" so the install doesn't show up as a spike.
+CUMULATIVE_TO_DELTA = True
 
 CONTEXT_LEN = 2048       # Must be a multiple of 32
 HORIZON = 512            # Must be a multiple of 64
 BATCH_SIZE = 4           # Measured on RTX 5090 (31 variates): bs=4 peaks ~24 GiB, bs=8 runs out of memory
 ACCUM_STEPS = 8          # Gradient accumulation: effective batch = BATCH_SIZE * ACCUM_STEPS = 32
-EPOCHS = 10
+EPOCHS = 1               # OPSD 15-min peaked on validation after epoch 1
 TRAIN_STRIDE = 16        # Step between training windows; 1 = every window (~16x slower, near-duplicate samples)
 LR = 1e-5                # Lower LR for full fine-tuning stability
 WEIGHT_DECAY = 1e-2
 GRAD_CLIP = 1.0
-SAVE_DIR = "./timesfm3_opsd_full"     # Separate from the HomeC checkpoint (timesfm3_multivariate_full)
+SAVE_DIR = "./root_opsd_household/timesfm3_household_full"  # Separate from the HomeC/OPSD checkpoints
 
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 LOG_EVERY = 100          # Print training progress every N steps
@@ -51,6 +57,34 @@ decode_with_grad = TimesFM3Torch.decode.__wrapped__
 # ==========================================
 # 2. CSV Loader & Sliding-Window Dataset
 # ==========================================
+def cumulative_to_delta(df: pd.DataFrame) -> pd.DataFrame:
+    """Turn cumulative meter readings into per-step deltas (also used by backtest.py)."""
+    # Leading zeros = meter not installed yet; mask them so the first real
+    # reading isn't a giant jump, then fill the masked span with 0 usage.
+    df = df.astype(np.float64)
+    df = df.mask(df.cumsum() == 0)
+    df = df.interpolate(method="linear", limit_area="inside")
+    df = df.diff().clip(lower=0)
+    # A meter catching up after a gap shows up as one huge step (up to ~400 kWh
+    # in a minute); treat values >10x the column's 99.99th percentile as missing.
+    df = df.mask(df > 10 * df.quantile(0.9999))
+    return df.interpolate(method="linear", limit_area="inside").fillna(0.0)
+
+def filter_date_range(df: pd.DataFrame, timestamp_col: str, start, end) -> pd.DataFrame:
+    """Keep rows with start <= timestamp < end (also used by backtest.py)."""
+    if start is None and end is None:
+        return df
+    ts = df[timestamp_col]
+    # Numeric timestamps are Unix seconds (OPSD household's utc_timestamp)
+    ts = pd.to_datetime(ts, unit="s", utc=True) if pd.api.types.is_numeric_dtype(ts) \
+        else pd.to_datetime(ts, utc=True)
+    keep = pd.Series(True, index=df.index)
+    if start is not None:
+        keep &= ts >= pd.Timestamp(start, tz="UTC")
+    if end is not None:
+        keep &= ts < pd.Timestamp(end, tz="UTC")
+    return df[keep]
+
 def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> np.ndarray:
     """
     Loads a chronological CSV, handles missing values, and returns
@@ -59,14 +93,21 @@ def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> np
     df = pd.read_csv(csv_path)
 
     if timestamp_col and timestamp_col in df.columns:
-        df = df.sort_values(by=timestamp_col).drop(columns=[timestamp_col])
+        df = df.sort_values(by=timestamp_col)
+        df = filter_date_range(df, timestamp_col, DATE_START, DATE_END)
+        df = df.drop(columns=[timestamp_col])
 
     # Keep only numeric columns and fill any missing values cleanly
     df = df.select_dtypes(include=[np.number])
-    dropped = [c for c in df.columns if any(re.search(p, c) for p in DROP_COLUMN_PATTERNS)]
+    dropped = [c for c in df.columns
+               if (KEEP_COLUMN_PATTERNS and not any(re.search(p, c) for p in KEEP_COLUMN_PATTERNS))
+               or any(re.search(p, c) for p in DROP_COLUMN_PATTERNS)]
     if dropped:
         df = df.drop(columns=dropped)
-        print(f"Dropped {len(dropped)} columns matching DROP_COLUMN_PATTERNS.")
+        print(f"Dropped {len(dropped)} columns (KEEP/DROP_COLUMN_PATTERNS).")
+    if CUMULATIVE_TO_DELTA:
+        df = cumulative_to_delta(df)
+        print("Converted cumulative meter readings to per-step deltas.")
     df = df.interpolate(method="linear", limit_direction="both").ffill().bfill()
 
     num_variates = df.shape[1]

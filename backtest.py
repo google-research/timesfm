@@ -3,7 +3,7 @@
 # naive last-value baseline) on held-out windows from the last 15% of the data,
 # the same region MV_training.py used for validation (never trained on).
 #
-# Usage: python backtest.py [--dataset homec|opsd]   (default: homec)
+# Usage: python backtest.py [--dataset homec|opsd|household]   (default: homec)
 import argparse
 import gc
 import re
@@ -13,14 +13,20 @@ import pandas as pd
 import torch
 from timesfm3 import TimesFM3Forecaster
 
+from MV_training import cumulative_to_delta, filter_date_range
+
 SOURCE_DIR = "/home/david/Documents/source.csv.files"
 BASE_MODEL = "google/timesfm-3.0-pytorch"
-# Per-dataset settings; drop_patterns must match what MV_training.py used.
+# Per-dataset settings; keep/drop patterns and the cumulative flag must match what
+# MV_training.py used. If keep_patterns is non-empty, only matching columns are kept.
 DATASETS = {
     "homec": {
         "csv": f"{SOURCE_DIR}/DATASET-root_homec_weather_HomeC.csv",
         "timestamp_col": "Time1",
+        "keep_patterns": [],
         "drop_patterns": [],
+        "date_range": (None, None),
+        "cumulative_to_delta": False,
         "fine_tuned": "/home/david/Public/timesfm3_multivariate_full",
         "results_csv": "backtest_results.csv",
         "predictions_npz": "backtest_predictions.npz",
@@ -28,11 +34,25 @@ DATASETS = {
     "opsd": {
         "csv": f"{SOURCE_DIR}/DATASET-root_opsd_timeseries_opsd_time_series_15min.csv",
         "timestamp_col": "utc_timestamp",
+        "keep_patterns": [],
         "drop_patterns": [r"_load_forecast_", r"_capacity$", r"_profile$",
                           r"_wind_generation_actual$", r"^DE_LU_"],
+        "date_range": (None, None),
+        "cumulative_to_delta": False,
         "fine_tuned": "./timesfm3_opsd_full",
         "results_csv": "backtest_results_opsd.csv",
         "predictions_npz": "backtest_predictions_opsd.npz",
+    },
+    "household": {
+        "csv": f"{SOURCE_DIR}/DATASET-root_opsd_household_1min_singleindex.csv",
+        "timestamp_col": "utc_timestamp",
+        "keep_patterns": [r"_grid_import$", r"_grid_export$", r"_pv(_|$)"],
+        "drop_patterns": [r"^DE_KN_public"],
+        "date_range": ("2016-03-01", "2017-03-01"),   # Period when most meters overlap
+        "cumulative_to_delta": True,   # Cumulative kWh meters -> kWh per minute
+        "fine_tuned": "./root_opsd_household/timesfm3_household_full",
+        "results_csv": "root_opsd_household/backtest_results.csv",
+        "predictions_npz": "root_opsd_household/backtest_predictions.npz",
     },
 }
 CONTEXT_LEN = 2048
@@ -48,10 +68,15 @@ def load_data(cfg: dict) -> tuple[np.ndarray, list[str]]:
     df = pd.read_csv(cfg["csv"], low_memory=False)
     ts = cfg["timestamp_col"]
     if ts in df.columns:
-        df = df.sort_values(by=ts).drop(columns=[ts])
+        df = df.sort_values(by=ts)
+        df = filter_date_range(df, ts, *cfg["date_range"]).drop(columns=[ts])
     df = df.select_dtypes(include=[np.number])
+    keep, drop = cfg["keep_patterns"], cfg["drop_patterns"]
     df = df.drop(columns=[c for c in df.columns
-                          if any(re.search(p, c) for p in cfg["drop_patterns"])])
+                          if (keep and not any(re.search(p, c) for p in keep))
+                          or any(re.search(p, c) for p in drop)])
+    if cfg["cumulative_to_delta"]:
+        df = cumulative_to_delta(df)
     df = df.interpolate(method="linear", limit_direction="both").ffill().bfill()
     return df.to_numpy(dtype=np.float32).T, list(df.columns)
 
