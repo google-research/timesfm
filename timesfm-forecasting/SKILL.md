@@ -55,8 +55,20 @@ Do **not** use this skill when:
 
 
 > **Note on Anomaly Detection**: TimesFM does not have built-in anomaly detection, but you
-> can use the **quantile forecasts as prediction intervals** — values outside the 90% CI
+> can use the **quantile forecasts as prediction intervals** — values outside the 80% PI
 > (q10–q90) are statistically unusual. See `examples/anomaly-detection/` for a full example.
+
+## Model Version & Weights License
+
+| Version | Weights license | Notes |
+| ------- | --------------- | ----- |
+| **2.5** (`google/timesfm-2.5-200m-pytorch`) | Apache-2.0 | Used throughout this skill. OK for commercial/production self-hosting. |
+| **3.0** (`google/timesfm-3.0-pytorch`) | `timesfm-non-commercial-license-v1.0` | Self-hosted weights are non-commercial, non-production only. Commercial use via Google Cloud (BigQuery ML). |
+
+TimesFM 3.0 adds native multivariate forecasting, past-only and past-and-future covariates, and
+an MLX backend for Apple silicon (`timesfm3.mlx.TimesFM3Forecaster`). Its API differs from 2.5 —
+see the repository README and `timesfm3-usage/`. Confirm the use is non-commercial before
+choosing self-hosted 3.0 weights; otherwise use 2.5 or BigQuery ML.
 
 ## ⚠️ Mandatory Preflight: System Requirements Check
 
@@ -217,18 +229,22 @@ point, quantiles = model.forecast_with_covariates(
 ```python
 point, q = model.forecast(horizon=H, inputs=[values])
 
-lower_90 = q[0, :, 1]  # 10th percentile
-upper_90 = q[0, :, 9]  # 90th percentile
+lower_80, upper_80 = q[0, :, 1], q[0, :, 9]  # q10, q90 → 80% PI
+lower_60, upper_60 = q[0, :, 2], q[0, :, 8]  # q20, q80 → 60% PI
 
 actual = test_values
-anomalies = (actual < lower_90) | (actual > upper_90)
+critical = (actual < lower_80) | (actual > upper_80)
+warning  = ~critical & ((actual < lower_60) | (actual > upper_60))
 ```
 
 | Severity | Condition | Interpretation |
 | -------- | --------- | -------------- |
-| **Normal** | Inside 80% CI | Expected behavior |
-| **Warning** | Outside 80% CI | Unusual but possible |
-| **Critical** | Outside 90% CI | Statistically rare (< 10% probability) |
+| **Normal** | Inside 60% PI (q20–q80) | Expected behavior |
+| **Warning** | Outside 60% PI, inside 80% PI | Unusual but possible (~40% of points fall outside q20–q80 by chance) |
+| **Critical** | Outside 80% PI (q10–q90) | Rare (~20% chance per point; q10/q90 are the outermost quantiles, so there is no 90% band) |
+
+> With many points, ~20% will land outside q10–q90 by chance alone. For alerting, require
+> consecutive misses or combine with a residual Z-score (as `examples/anomaly-detection/` does).
 
 > See `examples/anomaly-detection/` for a complete worked example with visualization.
 
@@ -451,7 +467,8 @@ cd examples/covariates-forecasting && python demo_covariates.py
 
 | Version | Params | Context | Status | HuggingFace checkpoint |
 | ------- | ------ | ------- | ------ | ---------------------- |
-| **2.5** | 200M | 16,384 | **Latest** | `google/timesfm-2.5-200m-pytorch` |
+| 3.0 | — | — | Latest (non-commercial weights; see above) | `google/timesfm-3.0-pytorch` |
+| **2.5** | 200M | 16,384 | Used by this skill (Apache-2.0) | `google/timesfm-2.5-200m-pytorch` |
 | 2.0 | 500M | 2,048 | Archived | `google/timesfm-2.0-500m-pytorch` |
 | 1.0 | 200M | 2,048 | Archived | `google/timesfm-1.0-200m-pytorch` |
 
