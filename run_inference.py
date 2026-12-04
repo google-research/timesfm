@@ -2,7 +2,7 @@
 # Multivariate forecast with TimesFM 3.0 on the GPU, for every CSV that
 # MV_training.py trains on (CSV_GLOB there).
 # Uses the fine-tuned checkpoint from MV_training.py (USE_FINETUNED = True); set it
-# to False to use the pretrained base model instead.
+# to False to use the pretrained base model (also used if the checkpoint is absent).
 import os
 import re
 
@@ -14,7 +14,7 @@ from timesfm3 import TimesFM3Forecaster
 # Same files and preprocessing as MV_training.py
 from MV_training import CSV_GLOB, CSV_PATHS, OUTPUT_DIR, SAVE_DIR, TIMESTAMP_COL, load_multivariate_csv
 
-USE_FINETUNED = True     # COMBED Energy: fine-tuned val loss 0.295 vs 0.342 pretrained
+USE_FINETUNED = True     # COMBED Current: fine-tuned val loss 0.301 vs 0.352 pretrained
 FINETUNED_DIR = SAVE_DIR  
 BASE_MODEL = "google/timesfm-3.0-pytorch"
 CONTEXT_LEN = 2048
@@ -23,7 +23,7 @@ FORECAST_DIR = os.path.join(OUTPUT_DIR, "forecasts")
 
 
 def output_csv_path(csv_path: str) -> str:
-    """DATASET-root_combed_iiitd-AHU_Energy0.csv -> forecasts/AHU_Energy0_forecast.csv"""
+    """DATASET-root_combed_iiitd-AHU_Current0.csv -> forecasts/AHU_Current0_forecast.csv"""
     name = os.path.splitext(os.path.basename(csv_path))[0]
     name = re.sub(r"^DATASET-root_[^-]+-", "", name)
     return os.path.join(FORECAST_DIR, f"{name}_forecast.csv")

@@ -19,13 +19,15 @@ from timesfm3 import TimesFM3Torch
 # 1. Configuration (Full Fine-Tuning on RTX 5090)
 # ==========================================
 MODEL_ID = "google/timesfm-3.0-pytorch"
-# COMBED (IIIT Delhi) energy meters, June 2014: 15 files (AHU, floor totals, lecture
-# block), each a single cumulative `energyuse` counter read every 30 s. Every file is
-# its own (univariate) series.
+# COMBED (IIIT Delhi) current meters, June 2014: the same 15 meters as the Energy and
+# Power runs (AHU, floor totals, lecture block), each a single `amperes` reading every
+# 30 s. Every file is its own (univariate) series.
+# (COMBED Energy used CSV_GLOB ".../DATASET-root_combed_iiitd*Energy?.csv",
+#  CUMULATIVE_TO_DELTA True; COMBED Power used "...*Power?.csv"; all else the same.)
 # (AMPds2 Vancouver used CSV_GLOB ".../DATASET-root_AMP_Vancouver-Electricity*.csv",
 #  TIMESTAMP_COL "unix_ts", DROP_COLUMN_PATTERNS [r"^(Pt|Qt|St)$"], no resampling,
 #  CUMULATIVE_TO_DELTA False, BATCH_SIZE 4 x ACCUM_STEPS 8, strides 256/256.)
-CSV_GLOB = "/home/david/Documents/source.csv.files/DATASET-root_combed_iiitd*Energy?.csv"  # <<<<
+CSV_GLOB = "/home/david/Documents/source.csv.files/DATASET-root_combed_iiitd*Current?.csv"  # <<<<
 CSV_PATHS = sorted(glob.glob(CSV_GLOB))
 TIMESTAMP_COL = "utctimestamp"     #<<<< Matched case-insensitively (unix_ts vs UNIX_TS). None if no time column
 # TimesFM 3 takes at most 32 variates. If KEEP_COLUMN_PATTERNS is non-empty, only
@@ -40,12 +42,13 @@ DROP_COLUMN_PATTERNS = []
 DATE_START = None
 DATE_END = None
 # Put every file on a regular grid of this many seconds (last reading in each bin,
-# gaps interpolated); None = use rows as they are. COMBED is 30 s, except
-# Floor_Total_Energy2, which is read every 3 s for 3 days.
+# gaps interpolated); None = use rows as they are. COMBED is 30 s (Floor_Total_Energy2
+# is read every 3 s; the Power and Current files are all 30 s, so this only guards
+# against gaps).
 RESAMPLE_SECONDS = 30
 # True converts cumulative meter readings to per-step deltas (see cumulative_to_delta).
-# COMBED's energyuse is a running total, so the model sees energy per 30 s.
-CUMULATIVE_TO_DELTA = True
+# COMBED Energy is a running total (True); Power and Current are instantaneous readings.
+CUMULATIVE_TO_DELTA = False
 
 CONTEXT_LEN = 2048       # Must be a multiple of 32
 HORIZON = 512            # Must be a multiple of 64
@@ -63,8 +66,8 @@ GRAD_CLIP = 1.0
 # (e.g. a sub-meter that is off) would make that std ~0, so it is floored at
 # SCALE_FLOOR_FRAC x the variate's std over its whole file.
 SCALE_FLOOR_FRAC = 0.1
-OUTPUT_DIR = "/home/david/timesfm/root_combed_iiitd/Energy"
-SAVE_DIR = os.path.join(OUTPUT_DIR, "timesfm3_combed_energy_full")
+OUTPUT_DIR = "/home/david/timesfm/root_combed_iiitd/Current"
+SAVE_DIR = os.path.join(OUTPUT_DIR, "timesfm3_combed_current_full")
 
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 LOG_EVERY = 100          # Print training progress every N steps
