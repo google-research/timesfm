@@ -215,6 +215,22 @@ class MultiQuantileLoss(nn.Module):
 # ==========================================
 # 4. Full Fine-Tuning Loop
 # ==========================================
+def evaluate(model, val_loader, criterion, device) -> float:
+    """Mean scaled pinball loss over the validation windows."""
+    model.eval()
+    total, count = 0.0, 0
+    with torch.no_grad():
+        for context, target, floor in val_loader:
+            context = context.to(device, non_blocking=True)
+            target = target.to(device, non_blocking=True)
+            floor = floor.to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                preds = model.decode(target=context, horizon=HORIZON)
+            loss = criterion(preds, target, context, floor)
+            total += loss.item() * context.size(0)
+            count += context.size(0)
+    return total / count
+
 def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -268,6 +284,12 @@ def train():
     best_val_loss = float("inf")
     os.makedirs(SAVE_DIR, exist_ok=True)
 
+    # Baseline: the pretrained model on the same validation windows, before any update
+    t0 = time.time()
+    base_val_loss = evaluate(model, val_loader, criterion, device)
+    print(f"Baseline (pretrained) Val Scaled Pinball Loss: {base_val_loss:.5f} "
+          f"({(time.time() - t0) / 60:.1f} min)")
+
     for epoch in range(1, EPOCHS + 1):
         model.train()
         train_loss = 0.0
@@ -303,21 +325,9 @@ def train():
 
         train_loss /= len(train_ds)
 
-        # Validation
-        model.eval()
-        val_loss = 0.0
-        with torch.no_grad():
-            for context, target, floor in val_loader:
-                context = context.to(device, non_blocking=True)
-                target = target.to(device, non_blocking=True)
-                floor = floor.to(device, non_blocking=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    preds = model.decode(target=context, horizon=HORIZON)
-                loss = criterion(preds, target, context, floor)
-                val_loss += loss.item() * context.size(0)
-
-        val_loss /= len(val_ds)
-        print(f"Epoch {epoch:02d}/{EPOCHS:02d} | Train Scaled Pinball Loss: {train_loss:.5f} | Val Scaled Pinball Loss: {val_loss:.5f}")
+        val_loss = evaluate(model, val_loader, criterion, device)
+        print(f"Epoch {epoch:02d}/{EPOCHS:02d} | Train Scaled Pinball Loss: {train_loss:.5f} | Val Scaled Pinball Loss: {val_loss:.5f} "
+              f"| vs baseline {100 * (val_loss - base_val_loss) / base_val_loss:+.1f}%")
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
