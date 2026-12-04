@@ -19,36 +19,42 @@ from timesfm3 import TimesFM3Torch
 # 1. Configuration (Full Fine-Tuning on RTX 5090)
 # ==========================================
 MODEL_ID = "google/timesfm-3.0-pytorch"
-# AMPds2 (Vancouver) electricity, 1-min, 2012-04-01 .. 2014-04-01. Every file is its
-# own multivariate series: 21 per-meter files (V, I, f, DPF, APF, P, Pt, Q, Qt, S, St)
-# and 4 per-quantity files (I, P, Q, S) with one column per meter (23 variates).
-CSV_GLOB = "/home/david/Documents/source.csv.files/DATASET-root_AMP_Vancouver-Electricity*.csv"  # <<<<
+# COMBED (IIIT Delhi) energy meters, June 2014: 15 files (AHU, floor totals, lecture
+# block), each a single cumulative `energyuse` counter read every 30 s. Every file is
+# its own (univariate) series.
+# (AMPds2 Vancouver used CSV_GLOB ".../DATASET-root_AMP_Vancouver-Electricity*.csv",
+#  TIMESTAMP_COL "unix_ts", DROP_COLUMN_PATTERNS [r"^(Pt|Qt|St)$"], no resampling,
+#  CUMULATIVE_TO_DELTA False, BATCH_SIZE 4 x ACCUM_STEPS 8, strides 256/256.)
+CSV_GLOB = "/home/david/Documents/source.csv.files/DATASET-root_combed_iiitd*Energy?.csv"  # <<<<
 CSV_PATHS = sorted(glob.glob(CSV_GLOB))
-TIMESTAMP_COL = "unix_ts"               #<<<< Matched case-insensitively (the I/P/Q/S files use UNIX_TS). None if no time column
+TIMESTAMP_COL = "utctimestamp"     #<<<< Matched case-insensitively (unix_ts vs UNIX_TS). None if no time column
 # TimesFM 3 takes at most 32 variates. If KEEP_COLUMN_PATTERNS is non-empty, only
 # numeric columns matching one of its regexes are kept; then any column matching
-# DROP_COLUMN_PATTERNS is removed. Pt, Qt and St are cumulative energy counters
-# that P, Q and S already give per minute, so they are dropped.
+# DROP_COLUMN_PATTERNS is removed.
 # (OPSD household 1-min used KEEP_COLUMN_PATTERNS = [r"_grid_import$", r"_grid_export$",
 #  r"_pv(_|$)"], DROP_COLUMN_PATTERNS = [r"^DE_KN_public"], 2016-03-01..2017-03-01,
 #  CUMULATIVE_TO_DELTA = True.)
 KEEP_COLUMN_PATTERNS = []
-DROP_COLUMN_PATTERNS = [r"^(Pt|Qt|St)$"]
+DROP_COLUMN_PATTERNS = []
 # Keep only rows in [DATE_START, DATE_END) (UTC; None = no limit).
 DATE_START = None
 DATE_END = None
+# Put every file on a regular grid of this many seconds (last reading in each bin,
+# gaps interpolated); None = use rows as they are. COMBED is 30 s, except
+# Floor_Total_Energy2, which is read every 3 s for 3 days.
+RESAMPLE_SECONDS = 30
 # True converts cumulative meter readings to per-step deltas (see cumulative_to_delta).
-CUMULATIVE_TO_DELTA = False
+# COMBED's energyuse is a running total, so the model sees energy per 30 s.
+CUMULATIVE_TO_DELTA = True
 
 CONTEXT_LEN = 2048       # Must be a multiple of 32
 HORIZON = 512            # Must be a multiple of 64
-BATCH_SIZE = 4           # Measured on RTX 5090 (31 variates): bs=4 peaks ~24 GiB, bs=8 runs out of memory
-ACCUM_STEPS = 8          # Gradient accumulation: effective batch = BATCH_SIZE * ACCUM_STEPS = 32
+BATCH_SIZE = 32          # 1 variate per window, so 32 series per batch (OPSD: 4 x 31 = 124 used ~24 GiB)
+ACCUM_STEPS = 1          # Gradient accumulation: effective batch = BATCH_SIZE * ACCUM_STEPS = 32
 EPOCHS = 1               # OPSD 15-min peaked on validation after epoch 1
-# 25 files x ~1.05M rows: stride 256 gives ~3.5k training windows per file (~87k total);
-# each minute still appears in 10 windows. Stride 16 would be ~1.4M windows.
-TRAIN_STRIDE = 256       # Step between training windows
-VAL_STRIDE = 256         # Step between validation windows
+# 15 files x ~86k steps: stride 16 gives ~4.4k training windows per file (~62k total).
+TRAIN_STRIDE = 16        # Step between training windows
+VAL_STRIDE = 64          # Step between validation windows
 LR = 1e-5                # Lower LR for full fine-tuning stability
 WEIGHT_DECAY = 1e-2
 GRAD_CLIP = 1.0
@@ -57,8 +63,8 @@ GRAD_CLIP = 1.0
 # (e.g. a sub-meter that is off) would make that std ~0, so it is floored at
 # SCALE_FLOOR_FRAC x the variate's std over its whole file.
 SCALE_FLOOR_FRAC = 0.1
-OUTPUT_DIR = "/home/david/timesfm/root_AMP_Vancouver"
-SAVE_DIR = os.path.join(OUTPUT_DIR, "timesfm3_vancouver_full")
+OUTPUT_DIR = "/home/david/timesfm/root_combed_iiitd/Energy"
+SAVE_DIR = os.path.join(OUTPUT_DIR, "timesfm3_combed_energy_full")
 
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 LOG_EVERY = 100          # Print training progress every N steps
@@ -82,14 +88,18 @@ def cumulative_to_delta(df: pd.DataFrame) -> pd.DataFrame:
     df = df.mask(df > 10 * df.quantile(0.9999))
     return df.interpolate(method="linear", limit_area="inside").fillna(0.0)
 
+def to_datetime_utc(ts: pd.Series) -> pd.Series:
+    """Parse a timestamp column; numbers are Unix seconds, or milliseconds (COMBED) if > 1e11."""
+    if pd.api.types.is_numeric_dtype(ts):
+        unit = "ms" if ts.abs().max() > 1e11 else "s"
+        return pd.to_datetime(ts, unit=unit, utc=True)
+    return pd.to_datetime(ts, utc=True)
+
 def filter_date_range(df: pd.DataFrame, timestamp_col: str, start, end) -> pd.DataFrame:
     """Keep rows with start <= timestamp < end (also used by backtest.py)."""
     if start is None and end is None:
         return df
-    ts = df[timestamp_col]
-    # Numeric timestamps are Unix seconds (OPSD household's utc_timestamp)
-    ts = pd.to_datetime(ts, unit="s", utc=True) if pd.api.types.is_numeric_dtype(ts) \
-        else pd.to_datetime(ts, utc=True)
+    ts = to_datetime_utc(df[timestamp_col])
     keep = pd.Series(True, index=df.index)
     if start is not None:
         keep &= ts >= pd.Timestamp(start, tz="UTC")
@@ -109,7 +119,12 @@ def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> tu
     if ts_col:
         df = df.sort_values(by=ts_col)
         df = filter_date_range(df, ts_col, DATE_START, DATE_END)
-        df = df.drop(columns=[ts_col])
+        if RESAMPLE_SECONDS:
+            df = df.set_index(to_datetime_utc(df[ts_col])).drop(columns=[ts_col])
+            df = df.select_dtypes(include=[np.number]).resample(f"{RESAMPLE_SECONDS}s").last()
+            df = df.reset_index(drop=True)
+        else:
+            df = df.drop(columns=[ts_col])
 
     # Keep only numeric columns and fill any missing values cleanly
     df = df.select_dtypes(include=[np.number])

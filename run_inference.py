@@ -1,9 +1,10 @@
 # run_inference.py
 # Multivariate forecast with TimesFM 3.0 on the GPU, for every CSV that
-# MV_training.py trains on (AMPds2 Vancouver electricity files).
+# MV_training.py trains on (CSV_GLOB there).
 # Uses the pretrained base model by default. Set USE_FINETUNED = True to use the
 # checkpoint from MV_training.py instead.
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -14,7 +15,7 @@ from timesfm3 import TimesFM3Forecaster
 from MV_training import CSV_GLOB, CSV_PATHS, OUTPUT_DIR, SAVE_DIR, TIMESTAMP_COL, load_multivariate_csv
 
 USE_FINETUNED = False
-FINETUNED_DIR = SAVE_DIR           # root_AMP_Vancouver/timesfm3_vancouver_full
+FINETUNED_DIR = SAVE_DIR  
 BASE_MODEL = "google/timesfm-3.0-pytorch"
 CONTEXT_LEN = 2048
 HORIZON = 128
@@ -22,9 +23,9 @@ FORECAST_DIR = os.path.join(OUTPUT_DIR, "forecasts")
 
 
 def output_csv_path(csv_path: str) -> str:
-    """DATASET-root_AMP_Vancouver-Electricity_B1E.csv -> forecasts/Electricity_B1E_forecast.csv"""
+    """DATASET-root_combed_iiitd-AHU_Energy0.csv -> forecasts/AHU_Energy0_forecast.csv"""
     name = os.path.splitext(os.path.basename(csv_path))[0]
-    name = name.removeprefix("DATASET-root_AMP_Vancouver-")
+    name = re.sub(r"^DATASET-root_[^-]+-", "", name)
     return os.path.join(FORECAST_DIR, f"{name}_forecast.csv")
 
 
