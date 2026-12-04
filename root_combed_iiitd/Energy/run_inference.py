@@ -1,8 +1,8 @@
 # run_inference.py
 # Multivariate forecast with TimesFM 3.0 on the GPU, for every CSV that
 # MV_training.py trains on (CSV_GLOB there).
-# Uses the pretrained base model by default. Set USE_FINETUNED = True to use the
-# checkpoint from MV_training.py instead.
+# Uses the fine-tuned checkpoint from MV_training.py (USE_FINETUNED = True); set it
+# to False to use the pretrained base model instead.
 import os
 import re
 
@@ -14,7 +14,7 @@ from timesfm3 import TimesFM3Forecaster
 # Same files and preprocessing as MV_training.py
 from MV_training import CSV_GLOB, CSV_PATHS, OUTPUT_DIR, SAVE_DIR, TIMESTAMP_COL, load_multivariate_csv
 
-USE_FINETUNED = False
+USE_FINETUNED = True     # COMBED Energy: fine-tuned val loss 0.295 vs 0.342 pretrained
 FINETUNED_DIR = SAVE_DIR  
 BASE_MODEL = "google/timesfm-3.0-pytorch"
 CONTEXT_LEN = 2048
