@@ -221,7 +221,7 @@ class MultiHeadAttention(nnx.Module):
         f"but module expects {self.in_features}."
       )
     if patch_mask is None:
-      patch_mask = jnp.zeros_like(inputs_q.shape[:-1], dtype=jnp.bool)
+      patch_mask = jnp.zeros(inputs_q.shape[:-1], dtype=jnp.bool)
 
     # For query: rope -> ln -> per_dim_scale
     query = self.query(inputs_q)
