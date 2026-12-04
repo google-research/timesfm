@@ -52,6 +52,11 @@ VAL_STRIDE = 256         # Step between validation windows
 LR = 1e-5                # Lower LR for full fine-tuning stability
 WEIGHT_DECAY = 1e-2
 GRAD_CLIP = 1.0
+# The loss is computed after dividing each variate by its context-window std, so
+# volts, amps, power factor and watts all count about equally. A flat context
+# (e.g. a sub-meter that is off) would make that std ~0, so it is floored at
+# SCALE_FLOOR_FRAC x the variate's std over its whole file.
+SCALE_FLOOR_FRAC = 0.1
 OUTPUT_DIR = "/home/david/timesfm/root_AMP_Vancouver"
 SAVE_DIR = os.path.join(OUTPUT_DIR, "timesfm3_vancouver_full")
 
@@ -159,9 +164,14 @@ class MultivariateTimeSeriesDataset(Dataset):
     Expects data of shape: (num_variates, total_timesteps)
     Returns context: (num_variates, CONTEXT_LEN)
             target:  (num_variates, HORIZON)
+            floor:   (num_variates,) lower bound for the loss scale
     """
-    def __init__(self, data: np.ndarray, context_len: int, horizon: int, stride: int = 1):
+    def __init__(self, data: np.ndarray, context_len: int, horizon: int, stride: int = 1,
+                 scale_floor: np.ndarray | None = None):
         self.data = torch.tensor(data, dtype=torch.float32)
+        if scale_floor is None:
+            scale_floor = SCALE_FLOOR_FRAC * data.std(axis=1)
+        self.scale_floor = torch.tensor(np.maximum(scale_floor, 1e-6), dtype=torch.float32)
         self.context_len = context_len
         self.horizon = horizon
         self.window_size = context_len + horizon
@@ -176,7 +186,7 @@ class MultivariateTimeSeriesDataset(Dataset):
         end = mid + self.horizon
         context = self.data[:, start:mid]
         target = self.data[:, mid:end]
-        return context, target
+        return context, target, self.scale_floor
 
 # ==========================================
 # 3. Pinball (Quantile) Loss Function
@@ -188,13 +198,17 @@ class MultiQuantileLoss(nn.Module):
             "quantiles", torch.tensor(quantiles, dtype=torch.float32).view(1, 1, 1, -1)
         )
 
-    def forward(self, preds: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(self, preds: torch.Tensor, target: torch.Tensor,
+                context: torch.Tensor, floor: torch.Tensor) -> torch.Tensor:
         """
-        preds:  (batch, variates, horizon, num_quantiles)
-        target: (batch, variates, horizon)
+        preds:   (batch, variates, horizon, num_quantiles)
+        target:  (batch, variates, horizon)
+        context: (batch, variates, context_len), sets each variate's scale
+        floor:   (batch, variates), minimum scale
         """
-        target = target.unsqueeze(-1)
-        errors = target - preds
+        scale = torch.maximum(context.float().std(dim=-1), floor).unsqueeze(-1)  # (B, V, 1)
+        target = (target.float() / scale).unsqueeze(-1)
+        errors = target - preds.float() / scale.unsqueeze(-1)
         loss = torch.maximum(self.quantiles * errors, (self.quantiles - 1.0) * errors)
         return loss.mean()
 
@@ -214,8 +228,11 @@ def train():
     for path in CSV_PATHS:
         data, _ = load_multivariate_csv(path, TIMESTAMP_COL)
         split = int(data.shape[1] * 0.85)
-        train_parts.append(MultivariateTimeSeriesDataset(data[:, :split], CONTEXT_LEN, HORIZON, stride=TRAIN_STRIDE))
-        val_parts.append(MultivariateTimeSeriesDataset(data[:, split:], CONTEXT_LEN, HORIZON, stride=VAL_STRIDE))
+        floor = SCALE_FLOOR_FRAC * data[:, :split].std(axis=1)   # from training part only
+        train_parts.append(MultivariateTimeSeriesDataset(data[:, :split], CONTEXT_LEN, HORIZON,
+                                                         stride=TRAIN_STRIDE, scale_floor=floor))
+        val_parts.append(MultivariateTimeSeriesDataset(data[:, split:], CONTEXT_LEN, HORIZON,
+                                                       stride=VAL_STRIDE, scale_floor=floor))
     train_ds, val_ds = ConcatDataset(train_parts), ConcatDataset(val_parts)
     print(f"{len(train_ds):,} training windows, {len(val_ds):,} validation windows.")
 
@@ -258,15 +275,16 @@ def train():
         num_batches = len(train_loader)
         optimizer.zero_grad(set_to_none=True)
 
-        for context, target in train_loader:
+        for context, target, floor in train_loader:
             context = context.to(device, non_blocking=True)  # (B, V, CONTEXT_LEN)
             target = target.to(device, non_blocking=True)    # (B, V, HORIZON)
+            floor = floor.to(device, non_blocking=True)      # (B, V)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 # decode() is decorated with @torch.no_grad(); call the undecorated
                 # function so gradients flow back into the model during training.
                 preds = decode_with_grad(model, target=context, horizon=HORIZON)
-                loss = criterion(preds, target)
+            loss = criterion(preds, target, context, floor)   # float32, outside autocast
 
             (loss / ACCUM_STEPS).backward()
             step += 1
@@ -289,16 +307,17 @@ def train():
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for context, target in val_loader:
+            for context, target, floor in val_loader:
                 context = context.to(device, non_blocking=True)
                 target = target.to(device, non_blocking=True)
+                floor = floor.to(device, non_blocking=True)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     preds = model.decode(target=context, horizon=HORIZON)
-                    loss = criterion(preds, target)
+                loss = criterion(preds, target, context, floor)
                 val_loss += loss.item() * context.size(0)
 
         val_loss /= len(val_ds)
-        print(f"Epoch {epoch:02d}/{EPOCHS:02d} | Train Pinball Loss: {train_loss:.5f} | Val Pinball Loss: {val_loss:.5f}")
+        print(f"Epoch {epoch:02d}/{EPOCHS:02d} | Train Scaled Pinball Loss: {train_loss:.5f} | Val Scaled Pinball Loss: {val_loss:.5f}")
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
