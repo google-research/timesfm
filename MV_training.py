@@ -2,51 +2,58 @@
 # Because TimesFM3Torch predicts in 64-step output patches (output_patch_length=64), a 512-step forecast horizon equals 8 output patches.
 # After training completes, merge the LoRA weights back into TimesFM3Torch and attach it to TimesFM3Forecaster to keep built-in RevIN normalization and stitching: merge_model.py
 # Handling missing values (NaN). TimesFM 3.0's internal patching expects clean floating-point tensors during training. Forward-fill or interpolate missing timestamps in your (num_variates, total_timesteps) array before passing it to MultivariateTimeSeriesDataset.
+import glob
 import math
 import os
+import random
 import re
 import time
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, ConcatDataset, Sampler
 from timesfm3 import TimesFM3Torch
 
 # ==========================================
 # 1. Configuration (Full Fine-Tuning on RTX 5090)
 # ==========================================
 MODEL_ID = "google/timesfm-3.0-pytorch"
-CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_opsd_household_1min_singleindex.csv"  # <<<<
-TIMESTAMP_COL = "utc_timestamp"               #<<<< Set to None if CSV has no date/time column
+# AMPds2 (Vancouver) electricity, 1-min, 2012-04-01 .. 2014-04-01. Every file is its
+# own multivariate series: 21 per-meter files (V, I, f, DPF, APF, P, Pt, Q, Qt, S, St)
+# and 4 per-quantity files (I, P, Q, S) with one column per meter (23 variates).
+CSV_GLOB = "/home/david/Documents/source.csv.files/DATASET-root_AMP_Vancouver-Electricity*.csv"  # <<<<
+CSV_PATHS = sorted(glob.glob(CSV_GLOB))
+TIMESTAMP_COL = "unix_ts"               #<<<< Matched case-insensitively (the I/P/Q/S files use UNIX_TS). None if no time column
 # TimesFM 3 takes at most 32 variates. If KEEP_COLUMN_PATTERNS is non-empty, only
 # numeric columns matching one of its regexes are kept; then any column matching
-# DROP_COLUMN_PATTERNS is removed. Household 1-min data: keep each site's grid
-# import/export and PV meters, dropping individual appliances and the two public
-# buildings, whose meters only recorded for a few months (21 of 68 columns).
-# (OPSD 15-min used DROP_COLUMN_PATTERNS = [r"_load_forecast_", r"_capacity$",
-#  r"_profile$", r"_wind_generation_actual$", r"^DE_LU_"] with no keep list.)
-KEEP_COLUMN_PATTERNS = [r"_grid_import$", r"_grid_export$", r"_pv(_|$)"]
-DROP_COLUMN_PATTERNS = [r"^DE_KN_public"]
-# Keep only rows in [DATE_START, DATE_END) (UTC; None = no limit). Most household
-# meters only overlap from 2016-02-29 to 2017-03-06; outside that, most read zero.
-DATE_START = "2016-03-01"
-DATE_END = "2017-03-01"
-# The household columns are cumulative kWh meter readings (0 before a meter was
-# installed). True converts them to energy per step (consecutive differences),
-# treating the leading zeros as "no data" so the install doesn't show up as a spike.
-CUMULATIVE_TO_DELTA = True
+# DROP_COLUMN_PATTERNS is removed. Pt, Qt and St are cumulative energy counters
+# that P, Q and S already give per minute, so they are dropped.
+# (OPSD household 1-min used KEEP_COLUMN_PATTERNS = [r"_grid_import$", r"_grid_export$",
+#  r"_pv(_|$)"], DROP_COLUMN_PATTERNS = [r"^DE_KN_public"], 2016-03-01..2017-03-01,
+#  CUMULATIVE_TO_DELTA = True.)
+KEEP_COLUMN_PATTERNS = []
+DROP_COLUMN_PATTERNS = [r"^(Pt|Qt|St)$"]
+# Keep only rows in [DATE_START, DATE_END) (UTC; None = no limit).
+DATE_START = None
+DATE_END = None
+# True converts cumulative meter readings to per-step deltas (see cumulative_to_delta).
+CUMULATIVE_TO_DELTA = False
 
 CONTEXT_LEN = 2048       # Must be a multiple of 32
 HORIZON = 512            # Must be a multiple of 64
 BATCH_SIZE = 4           # Measured on RTX 5090 (31 variates): bs=4 peaks ~24 GiB, bs=8 runs out of memory
 ACCUM_STEPS = 8          # Gradient accumulation: effective batch = BATCH_SIZE * ACCUM_STEPS = 32
 EPOCHS = 1               # OPSD 15-min peaked on validation after epoch 1
-TRAIN_STRIDE = 16        # Step between training windows; 1 = every window (~16x slower, near-duplicate samples)
+# 25 files x ~1.05M rows: stride 256 gives ~3.5k training windows per file (~87k total);
+# each minute still appears in 10 windows. Stride 16 would be ~1.4M windows.
+TRAIN_STRIDE = 256       # Step between training windows
+VAL_STRIDE = 256         # Step between validation windows
 LR = 1e-5                # Lower LR for full fine-tuning stability
 WEIGHT_DECAY = 1e-2
 GRAD_CLIP = 1.0
-SAVE_DIR = "./root_opsd_household/timesfm3_household_full"  # Separate from the HomeC/OPSD checkpoints
+OUTPUT_DIR = "/home/david/timesfm/root_AMP_Vancouver"
+SAVE_DIR = os.path.join(OUTPUT_DIR, "timesfm3_vancouver_full")
 
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 LOG_EVERY = 100          # Print training progress every N steps
@@ -85,17 +92,19 @@ def filter_date_range(df: pd.DataFrame, timestamp_col: str, start, end) -> pd.Da
         keep &= ts < pd.Timestamp(end, tz="UTC")
     return df[keep]
 
-def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> np.ndarray:
+def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> tuple[np.ndarray, list[str]]:
     """
     Loads a chronological CSV, handles missing values, and returns
-    a float32 array of shape: (num_variates, total_timesteps).
+    a float32 array of shape (num_variates, total_timesteps) and the column names.
     """
     df = pd.read_csv(csv_path)
 
-    if timestamp_col and timestamp_col in df.columns:
-        df = df.sort_values(by=timestamp_col)
-        df = filter_date_range(df, timestamp_col, DATE_START, DATE_END)
-        df = df.drop(columns=[timestamp_col])
+    # Match the timestamp column case-insensitively (unix_ts vs UNIX_TS)
+    ts_col = next((c for c in df.columns if timestamp_col and c.lower() == timestamp_col.lower()), None)
+    if ts_col:
+        df = df.sort_values(by=ts_col)
+        df = filter_date_range(df, ts_col, DATE_START, DATE_END)
+        df = df.drop(columns=[ts_col])
 
     # Keep only numeric columns and fill any missing values cleanly
     df = df.select_dtypes(include=[np.number])
@@ -117,8 +126,33 @@ def load_multivariate_csv(csv_path: str, timestamp_col: str | None = None) -> np
 
     # Transpose from (time, variates) -> (variates, time)
     data = df.to_numpy(dtype=np.float32).T
-    print(f"Loaded CSV: {num_variates} variates, {data.shape[1]} timesteps.")
-    return data
+    print(f"Loaded {os.path.basename(csv_path)}: {num_variates} variates, {data.shape[1]} timesteps.")
+    return data, list(df.columns)
+
+class PerFileBatchSampler(Sampler):
+    """
+    Batches for a ConcatDataset whose parts have different variate counts:
+    every batch draws from a single part so the tensors can be stacked.
+    """
+    def __init__(self, sizes: list[int], batch_size: int, shuffle: bool):
+        self.sizes = sizes
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.offsets = np.cumsum([0] + sizes[:-1]).tolist()
+
+    def __iter__(self):
+        batches = []
+        for offset, size in zip(self.offsets, self.sizes):
+            idx = list(range(offset, offset + size))
+            if self.shuffle:
+                random.shuffle(idx)
+            batches += [idx[i:i + self.batch_size] for i in range(0, size, self.batch_size)]
+        if self.shuffle:
+            random.shuffle(batches)
+        return iter(batches)
+
+    def __len__(self):
+        return sum(math.ceil(s / self.batch_size) for s in self.sizes)
 
 class MultivariateTimeSeriesDataset(Dataset):
     """
@@ -171,16 +205,24 @@ def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cuda.matmul.allow_tf32 = True
 
-    data = load_multivariate_csv(CSV_PATH, TIMESTAMP_COL)
-    total_steps = data.shape[1]
+    if not CSV_PATHS:
+        raise FileNotFoundError(f"No CSV files match {CSV_GLOB}")
+    print(f"Training on {len(CSV_PATHS)} files matching {CSV_GLOB}")
 
-    # Chronological 85% / 15% train-validation split
-    split = int(total_steps * 0.85)
-    train_ds = MultivariateTimeSeriesDataset(data[:, :split], CONTEXT_LEN, HORIZON, stride=TRAIN_STRIDE)
-    val_ds = MultivariateTimeSeriesDataset(data[:, split:], CONTEXT_LEN, HORIZON, stride=16)
+    # Chronological 85% / 15% train-validation split within each file
+    train_parts, val_parts = [], []
+    for path in CSV_PATHS:
+        data, _ = load_multivariate_csv(path, TIMESTAMP_COL)
+        split = int(data.shape[1] * 0.85)
+        train_parts.append(MultivariateTimeSeriesDataset(data[:, :split], CONTEXT_LEN, HORIZON, stride=TRAIN_STRIDE))
+        val_parts.append(MultivariateTimeSeriesDataset(data[:, split:], CONTEXT_LEN, HORIZON, stride=VAL_STRIDE))
+    train_ds, val_ds = ConcatDataset(train_parts), ConcatDataset(val_parts)
+    print(f"{len(train_ds):,} training windows, {len(val_ds):,} validation windows.")
 
-    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=4, pin_memory=True)
-    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=4, pin_memory=True)
+    train_loader = DataLoader(train_ds, num_workers=4, pin_memory=True,
+                              batch_sampler=PerFileBatchSampler([len(d) for d in train_parts], BATCH_SIZE, shuffle=True))
+    val_loader = DataLoader(val_ds, num_workers=4, pin_memory=True,
+                            batch_sampler=PerFileBatchSampler([len(d) for d in val_parts], BATCH_SIZE, shuffle=False))
 
     # Load full model and unfreeze all parameters
     model = TimesFM3Torch.from_pretrained(MODEL_ID).to(device)

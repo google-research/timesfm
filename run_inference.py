@@ -1,8 +1,8 @@
 # run_inference.py
-# Multivariate forecast with TimesFM 3.0 on the GPU.
+# Multivariate forecast with TimesFM 3.0 on the GPU, for every CSV that
+# MV_training.py trains on (AMPds2 Vancouver electricity files).
 # Uses the pretrained base model by default. Set USE_FINETUNED = True to use the
-# checkpoint from MV_training.py instead (backtest.py found it no more accurate
-# than the base model on this dataset: scaled MAE 0.385 vs 0.387).
+# checkpoint from MV_training.py instead.
 import os
 
 import numpy as np
@@ -10,31 +10,28 @@ import pandas as pd
 import torch
 from timesfm3 import TimesFM3Forecaster
 
-# Same data and preprocessing as MV_training.py
-CSV_PATH = "/home/david/Documents/source.csv.files/DATASET-root_homec_weather_HomeC.csv"
-TIMESTAMP_COL = "Time1"          # Set to None if CSV has no date/time column
+# Same files and preprocessing as MV_training.py
+from MV_training import CSV_GLOB, CSV_PATHS, OUTPUT_DIR, SAVE_DIR, TIMESTAMP_COL, load_multivariate_csv
+
 USE_FINETUNED = False
-FINETUNED_DIR = "/home/david/Public/timesfm3_multivariate_full"
+FINETUNED_DIR = SAVE_DIR           # root_AMP_Vancouver/timesfm3_vancouver_full
 BASE_MODEL = "google/timesfm-3.0-pytorch"
 CONTEXT_LEN = 2048
 HORIZON = 128
-OUTPUT_CSV = "run_inference_forecast.csv"
+FORECAST_DIR = os.path.join(OUTPUT_DIR, "forecasts")
 
 
-def load_context(csv_path: str, timestamp_col: str | None) -> tuple[np.ndarray, list[str]]:
-    """Return the most recent CONTEXT_LEN steps as (num_variates, CONTEXT_LEN)."""
-    df = pd.read_csv(csv_path, low_memory=False)
-    if timestamp_col and timestamp_col in df.columns:
-        df = df.sort_values(by=timestamp_col).drop(columns=[timestamp_col])
-    df = df.select_dtypes(include=[np.number])
-    df = df.interpolate(method="linear", limit_direction="both").ffill().bfill()
-    if not 1 <= df.shape[1] <= 32:
-        raise ValueError(f"TimesFM 3.0 supports 1-32 variates, found {df.shape[1]}.")
-    return df.tail(CONTEXT_LEN).to_numpy(dtype=np.float32).T, list(df.columns)
+def output_csv_path(csv_path: str) -> str:
+    """DATASET-root_AMP_Vancouver-Electricity_B1E.csv -> forecasts/Electricity_B1E_forecast.csv"""
+    name = os.path.splitext(os.path.basename(csv_path))[0]
+    name = name.removeprefix("DATASET-root_AMP_Vancouver-")
+    return os.path.join(FORECAST_DIR, f"{name}_forecast.csv")
 
 
 def main():
     torch.set_float32_matmul_precision("high")
+    if not CSV_PATHS:
+        raise FileNotFoundError(f"No CSV files match {CSV_GLOB}")
 
     checkpoint = BASE_MODEL
     if USE_FINETUNED:
@@ -45,18 +42,21 @@ def main():
 
     forecaster = TimesFM3Forecaster.from_pretrained(checkpoint)  # picks CUDA automatically
     print(f"Model loaded from {checkpoint} on {forecaster.device}.")
+    os.makedirs(FORECAST_DIR, exist_ok=True)
 
-    context, columns = load_context(CSV_PATH, TIMESTAMP_COL)
-    print(f"Context: {context.shape[0]} variates x {context.shape[1]} steps.")
+    for csv_path in CSV_PATHS:
+        data, columns = load_multivariate_csv(csv_path, TIMESTAMP_COL)
+        context = np.ascontiguousarray(data[:, -CONTEXT_LEN:])   # most recent CONTEXT_LEN steps
 
-    # Forecast HORIZON steps ahead across all variates simultaneously
-    out = forecaster.predict(context=context, horizon=HORIZON, return_quantiles=True)
-    point_forecast = out.forecast          # (num_variates, HORIZON)
-    quantile_forecast = out.quantiles      # (num_variates, HORIZON, num_quantiles)
-    print(f"Point forecast: {point_forecast.shape}, quantiles: {quantile_forecast.shape}")
+        # Forecast HORIZON steps ahead across all variates simultaneously
+        out = forecaster.predict(context=context, horizon=HORIZON, return_quantiles=True)
+        point_forecast = out.forecast          # (num_variates, HORIZON)
+        quantile_forecast = out.quantiles      # (num_variates, HORIZON, num_quantiles)
+        print(f"  point forecast {point_forecast.shape}, quantiles {quantile_forecast.shape}")
 
-    pd.DataFrame(point_forecast.T, columns=columns).to_csv(OUTPUT_CSV, index_label="step")
-    print(f"Saved point forecast to {OUTPUT_CSV}")
+        output_csv = output_csv_path(csv_path)
+        pd.DataFrame(point_forecast.T, columns=columns).to_csv(output_csv, index_label="step")
+        print(f"  saved {output_csv}")
 
 
 if __name__ == "__main__":
