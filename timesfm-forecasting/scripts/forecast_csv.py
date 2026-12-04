@@ -9,10 +9,11 @@ Usage:
     python forecast_csv.py input.csv --horizon 12 --date-col date --value-cols sales,revenue
     python forecast_csv.py input.csv --horizon 52 --output forecasts.csv
     python forecast_csv.py input.csv --horizon 30 --output forecasts.json --format json
+    python forecast_csv.py input.csv --horizon 24 --model v2.5
 
 The script automatically:
   1. Runs the system preflight check (exits if it fails).
-  2. Loads TimesFM 2.5 from Hugging Face.
+  2. Loads TimesFM (3.0 by default, or 2.5 with --model v2.5) from Hugging Face.
   3. Reads the CSV and identifies time series columns.
   4. Forecasts each series with prediction intervals.
   5. Writes results to the specified output file.
@@ -29,14 +30,27 @@ import numpy as np
 import pandas as pd
 
 
-def run_preflight() -> dict:
+MODEL_CHOICES = ("v3.0", "v2.5")
+DEFAULT_MODEL = "v3.0"
+
+# Quantile levels written to the output, keyed by output field name.
+OUTPUT_QUANTILES = {
+    "lower_90": 0.1,
+    "lower_80": 0.2,
+    "median": 0.5,
+    "upper_80": 0.8,
+    "upper_90": 0.9,
+}
+
+
+def run_preflight(model_version: str = DEFAULT_MODEL) -> dict:
     """Run the system preflight check and return the report."""
     # Import the check_system module from the same directory
     script_dir = Path(__file__).parent
     sys.path.insert(0, str(script_dir))
     from check_system import run_checks
 
-    report = run_checks("v2.5")
+    report = run_checks(model_version)
     if not report.passed:
         print("\n🛑 System check FAILED. Cannot proceed with forecasting.")
         print(f"   {report.verdict_detail}")
@@ -46,12 +60,20 @@ def run_preflight() -> dict:
     return report.to_dict()
 
 
-def load_model(batch_size: int = 32):
-    """Load and compile the TimesFM model."""
+def load_model(batch_size: int = 32, model_version: str = DEFAULT_MODEL):
+    """Load the requested TimesFM model, ready for forecasting."""
     import torch
     import timesfm
 
     torch.set_float32_matmul_precision("high")
+
+    if model_version == "v3.0":
+        print("Loading TimesFM 3.0 from Hugging Face...")
+        return timesfm.TimesFM3Forecaster.from_pretrained(
+            "google/timesfm-3.0-pytorch", per_core_batch_size=batch_size
+        )
+    if model_version != "v2.5":
+        raise ValueError(f"Unsupported model version: {model_version!r}")
 
     print("Loading TimesFM 2.5 from Hugging Face...")
     model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(
@@ -129,20 +151,43 @@ def forecast_series(
         inputs.append(values)
 
     print(f"Forecasting {len(inputs)} series with horizon={horizon}...")
-    point, quantiles = model.forecast(horizon=horizon, inputs=inputs)
+    if hasattr(model, "predict_batch"):
+        point, quantiles, levels = _forecast_timesfm3(model, inputs, horizon)
+    else:
+        # TimesFM 2.5: quantile axis is [mean, q0.1, ..., q0.9].
+        point, quantiles = model.forecast(horizon=horizon, inputs=inputs)
+        levels = [None] + [round(0.1 * k, 1) for k in range(1, 10)]
 
+    index = {name: levels.index(q) for name, q in OUTPUT_QUANTILES.items()}
     results = {}
     for i, col in enumerate(value_cols):
-        results[col] = {
-            "forecast": point[i].tolist(),
-            "lower_90": quantiles[i, :, 1].tolist(),  # 10th percentile
-            "lower_80": quantiles[i, :, 2].tolist(),  # 20th percentile
-            "median": quantiles[i, :, 5].tolist(),  # 50th percentile
-            "upper_80": quantiles[i, :, 8].tolist(),  # 80th percentile
-            "upper_90": quantiles[i, :, 9].tolist(),  # 90th percentile
-        }
+        results[col] = {"forecast": np.asarray(point[i]).tolist()}
+        for name, q_idx in index.items():
+            results[col][name] = np.asarray(quantiles[i])[:, q_idx].tolist()
 
     return results
+
+
+def _forecast_timesfm3(
+    model, inputs: list[np.ndarray], horizon: int
+) -> tuple[np.ndarray, np.ndarray, list[float]]:
+    """Forecast with a TimesFM3Forecaster.
+
+    Returns (point [n, h], quantiles [n, h, q], quantile levels [q]). The
+    forecaster interpolates NaN gaps itself, so the CSV time grid is kept.
+    """
+    outputs = list(
+        model.predict_batch(
+            contexts=inputs,
+            horizon=horizon,
+            return_quantiles=True,
+            make_positive=True,
+        )
+    )
+    point = np.stack([np.asarray(o.forecast)[:horizon] for o in outputs])
+    quantiles = np.stack([np.asarray(o.quantiles)[:horizon] for o in outputs])
+    levels = [round(float(q), 4) for q in model.config.quantiles]
+    return point, quantiles, levels
 
 
 def write_csv_output(
@@ -220,6 +265,12 @@ def main() -> None:
         help="Output format (inferred from --output extension if not set)",
     )
     parser.add_argument(
+        "--model",
+        choices=MODEL_CHOICES,
+        default=DEFAULT_MODEL,
+        help=f"TimesFM version to use (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=None,
@@ -245,14 +296,14 @@ def main() -> None:
     # 1. Preflight check
     if not args.skip_check:
         print("Running system preflight check...")
-        report = run_preflight()
+        report = run_preflight(args.model)
         batch_size = args.batch_size or report.get("recommended_batch_size", 32)
     else:
         print("⚠️ Skipping system check (--skip-check). Proceed with caution.")
         batch_size = args.batch_size or 32
 
     # 2. Load model
-    model = load_model(batch_size=batch_size)
+    model = load_model(batch_size=batch_size, model_version=args.model)
 
     # 3. Load CSV
     df, cols, date_col = load_csv(args.input, args.date_col, value_cols)

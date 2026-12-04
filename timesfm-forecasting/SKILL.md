@@ -416,6 +416,10 @@ python scripts/forecast_csv.py input.csv \
     --output forecasts.csv
 ```
 
+Uses TimesFM 3.0 (`google/timesfm-3.0-pytorch`) by default; pass
+`--model v2.5` to use TimesFM 2.5 instead. The preflight check runs against
+the chosen model's requirements.
+
 ## 📖 Reference Documentation
 
 | File | Contents |
