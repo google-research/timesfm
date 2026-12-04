@@ -33,6 +33,16 @@ import math
 # ---------------------------------------------------------------------------
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "v3.0": {
+        "name": "TimesFM 3.0",
+        "params": "331M",
+        "min_ram_gb": 4.0,
+        "recommended_ram_gb": 8.0,
+        "min_vram_gb": 2.0,
+        "recommended_vram_gb": 4.0,
+        "disk_gb": 3.0,  # ~1.3 GB safetensors + overhead
+        "hf_repo": "google/timesfm-3.0-pytorch",
+    },
     "v2.5": {
         "name": "TimesFM 2.5 (200M)",
         "params": "200M",
