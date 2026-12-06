@@ -359,14 +359,28 @@ def _fix_quantile_crossing_fn(full_forecast):
 def _before_model_decode(fc, inputs, masks):
   """All Jax steps before model decode call."""
   if fc.infer_is_positive:
-    is_positive = jnp.all(inputs >= 0, axis=-1, keepdims=True)
+    is_positive = jnp.all((inputs >= 0) | masks, axis=-1, keepdims=True)
   else:
     is_positive = None
 
   if fc.normalize_inputs:
-    mu = jnp.mean(inputs, axis=-1, keepdims=True)
-    sigma = jnp.std(inputs, axis=-1, keepdims=True)
-    inputs = revin(inputs, mu, sigma, reverse=False)
+    # Compute statistics over unmasked entries at a bounded scale to avoid
+    # float32 overflow.
+    valid = ~masks
+    valid_inputs = jnp.where(valid, inputs, 0.0)
+    count = jnp.sum(valid.astype(inputs.dtype), axis=-1, keepdims=True)
+    magnitude = jnp.maximum(
+      jnp.max(jnp.abs(valid_inputs), axis=-1, keepdims=True),
+      1.0,
+    )
+    scaled_inputs = valid_inputs / magnitude
+    scaled_mu = jnp.sum(scaled_inputs, axis=-1, keepdims=True) / jnp.maximum(count, 1.0)
+    mu = scaled_mu * magnitude
+    centered = jnp.where(valid, (valid_inputs - mu) / magnitude, 0.0)
+    sq_sum = jnp.sum(centered * centered, axis=-1, keepdims=True)
+    scaled_var = jnp.where(count > 0, sq_sum / jnp.maximum(count, 1.0), 0.0)
+    sigma = jnp.sqrt(scaled_var) * magnitude
+    inputs = jnp.where(valid, revin(valid_inputs, mu, sigma, reverse=False), 0.0)
   else:
     mu, sigma = None, None
 

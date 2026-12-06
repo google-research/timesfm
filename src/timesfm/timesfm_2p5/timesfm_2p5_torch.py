@@ -445,17 +445,31 @@ class TimesFM_2p5_200M_torch(
       batch_size = inputs.shape[0]
 
       if fc.infer_is_positive:
-        is_positive = torch.all(inputs >= 0, dim=-1, keepdim=True)
+        is_positive = torch.all((inputs >= 0) | masks, dim=-1, keepdim=True)
       else:
         is_positive = None
 
       if fc.normalize_inputs:
-        # Compute statistics at a bounded scale to avoid float32 overflow.
-        magnitude = inputs.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
-        scaled_inputs = inputs / magnitude
-        mu = torch.mean(scaled_inputs, dim=-1, keepdim=True) * magnitude
-        sigma = torch.std(scaled_inputs, dim=-1, keepdim=True) * magnitude
-        inputs = revin(inputs, mu, sigma, reverse=False)
+        # Compute statistics over unmasked entries at a bounded scale to avoid
+        # float32 overflow.
+        valid = ~masks
+        valid_inputs = torch.where(valid, inputs, 0.0)
+        count = valid.to(inputs.dtype).sum(dim=-1, keepdim=True)
+        magnitude = valid_inputs.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        scaled_inputs = valid_inputs / magnitude
+        scaled_mu = scaled_inputs.sum(dim=-1, keepdim=True) / count.clamp_min(1.0)
+        mu = scaled_mu * magnitude
+        centered = torch.where(valid, (valid_inputs - mu) / magnitude, 0.0)
+        sq_sum = (centered * centered).sum(dim=-1, keepdim=True)
+        scaled_var = torch.where(
+          count > 1,
+          sq_sum / (count - 1).clamp_min(1.0),
+          0.0,
+        )
+        sigma = torch.sqrt(scaled_var) * magnitude
+        inputs = torch.where(
+          valid, revin(valid_inputs, mu, sigma, reverse=False), 0.0
+        )
       else:
         mu, sigma = None, None
 
