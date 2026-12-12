@@ -14,10 +14,12 @@
 
 """TimesFM3 API.
 
-The PyTorch backend lives in ``timesfm3.torch`` and the MLX (Apple Silicon) backend in
-``timesfm3.mlx``. For backward compatibility the PyTorch API is also re-exported at the top level
+The PyTorch backend lives in ``timesfm3.torch``, the MLX (Apple Silicon) backend in
+``timesfm3.mlx``, and the managed BigQuery ``AI.FORECAST`` backend in ``timesfm3.bigquery``. For
+backward compatibility the PyTorch API is also re-exported at the top level
 (``from timesfm3 import TimesFM3Forecaster``); these names are resolved lazily so that importing
-``timesfm3`` — or ``timesfm3.mlx`` — does not require PyTorch to be installed.
+``timesfm3`` — or ``timesfm3.mlx`` / ``timesfm3.bigquery`` — does not require PyTorch to be
+installed.
 """
 
 _TORCH_EXPORTS = frozenset(

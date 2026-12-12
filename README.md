@@ -126,6 +126,9 @@ pip install timesfm[torch]
 
 # Or, for MLX-native inference on Apple silicon (no PyTorch required)
 pip install timesfm[mlx]
+
+# Or, for BigQuery's managed AI.FORECAST backend (no PyTorch or local weights required)
+pip install "timesfm[bigquery]"
 ```
 
 #### Local Install
@@ -248,6 +251,41 @@ Contexts longer than `global_context` (15,360) are truncated to their most recen
 decode, matching the PyTorch backend. `use_symmetric_averaging`, `use_znorm`, and `padding_mode`
 (`"none"` / `"edge"`) are all supported and numerically matched to the PyTorch backend, so the MLX
 forecaster is a drop-in for the univariate and covariate forecasting paths.
+
+#### Google Cloud: BigQuery backend
+
+A managed BigQuery backend runs TimesFM 3.0 through BigQuery's
+[`AI.FORECAST`](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-forecast)
+function with the same `TimesFM3Forecaster` interface (`predict` / `predict_batch`, univariate or
+multivariate, with past-only and past-future covariates) — no local GPU, PyTorch, or checkpoint
+download required. Usage through BigQuery is governed by the
+[Google Cloud Terms of Service](https://cloud.google.com/product-terms) and permits commercial and
+production use.
+
+```python
+import numpy as np
+from timesfm3.bigquery import TimesFM3Forecaster
+
+forecaster = TimesFM3Forecaster(project="your-gcp-project-id", location="US")
+
+context = np.sin(np.linspace(0, 20, 128)).astype(np.float32)
+out = forecaster.predict(context, horizon=24, confidence_level=0.8)
+print(out.forecast.shape)                         # (24,)  median forecast
+print(out.prediction_interval_lower_bound.shape)  # (24,)
+print(out.prediction_interval_upper_bound.shape)  # (24,)
+
+# Batch multiple series into a single BigQuery AI.FORECAST query.
+outs = list(forecaster.predict_batch([context] * 8, horizon=24))
+```
+
+Small batches are sent inline via `UNNEST`; larger batches are automatically staged as Parquet into
+an expiring temporary table (pass `temp_dataset="my_dataset"` to override BigQuery's anonymous
+dataset). Note that `return_quantiles=True` is not currently supported because `AI.FORECAST` returns
+a single (potentially asymmetric) prediction interval for the requested `confidence_level` rather
+than the 9-decile quantile array.
+
+See [`timesfm3-usage/notebooks/bigquery_ai_forecast.ipynb`](timesfm3-usage/notebooks/bigquery_ai_forecast.ipynb)
+for an end-to-end example notebook (univariate, batched, multivariate, and past/future covariates).
 
 #### 2. Multivariate Forecasting with Covariates
 

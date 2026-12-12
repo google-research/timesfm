@@ -28,6 +28,10 @@ mlx = [
     "safetensors>=0.4.0",
     "huggingface-hub>=0.24.0",
 ]
+bigquery = [
+    "google-cloud-bigquery>=3.0.0",
+    "pyarrow>=14.0.0",
+]
 # CPU-compatible (works on any machine)
 flax = [
   "flax",
