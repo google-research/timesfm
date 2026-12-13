@@ -63,6 +63,30 @@ class TestUpdateRunningStats:
     assert new_mu.item() == pytest.approx(expected_mu, abs=1e-5)
     assert new_sigma.item() == pytest.approx(expected_sigma, abs=1e-5)
 
+  @pytest.mark.parametrize("position", [0, 2])
+  @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+  def test_masked_nonfinite_values_are_ignored(self, invalid, position):
+    """Masked positions holding NaN/Inf must not poison the running stats.
+
+    Padded or missing patches can carry non-finite placeholders. Masking them
+    out must be equivalent to dropping them, so the mean and std stay finite
+    and match the statistics of the unmasked values alone.
+    """
+    values = [1.0, 2.0, 3.0, 4.0]
+    values[position] = invalid
+    x = torch.tensor([values])
+    mask = torch.zeros_like(x, dtype=torch.bool)
+    mask[0, position] = True
+
+    (new_n, new_mu, new_sigma), _ = update_running_stats(
+      torch.zeros(1), torch.zeros(1), torch.zeros(1), x, mask
+    )
+
+    valid = [v for i, v in enumerate([1.0, 2.0, 3.0, 4.0]) if i != position]
+    assert new_n.item() == pytest.approx(3.0)
+    assert new_mu.item() == pytest.approx(float(np.mean(valid)), abs=1e-5)
+    assert new_sigma.item() == pytest.approx(float(np.std(valid)), abs=1e-5)
+
   def test_incremental_accumulation_matches_full_computation(self):
     """Accumulating two batches incrementally must yield the same result
     as computing statistics over all values at once.
