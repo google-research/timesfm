@@ -68,7 +68,7 @@ python scripts/check_system.py
 
 This script checks:
 
-1. **Available RAM** — warns if below 4 GB, blocks if below 2 GB
+1. **Total RAM** — warns if below 4 GB, blocks if below 2 GB
 2. **GPU availability** — detects CUDA/MPS devices and VRAM
 3. **Disk space** — verifies room for the ~800 MB model download
 4. **Python version** — requires 3.10+
@@ -397,7 +397,7 @@ python scripts/check_system.py \
 
 **What it checks**:
 
-1. **Available RAM** — warns if below 4 GB, blocks if below 2 GB
+1. **Total RAM** — warns if below 4 GB, blocks if below 2 GB
 2. **GPU availability** — detects CUDA/MPS devices and VRAM
 3. **Disk space** — verifies room for the ~800 MB model download
 4. **Python version** — requires 3.10+

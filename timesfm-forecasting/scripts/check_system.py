@@ -541,7 +541,7 @@ def check_dataset_fit(
     else:
         return (
             True,
-            f"Dataset fits comfortably: {required:.1f} GB needed, {total_ram:.1f} GB available.",
+            f"Dataset fits comfortably: {required:.1f} GB needed, {total_ram:.1f} GB total.",
             memory,
         )
 
