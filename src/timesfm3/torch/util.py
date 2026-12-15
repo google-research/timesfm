@@ -146,6 +146,27 @@ def update_running_stats(
   return new_n, new_mu, new_sigma
 
 
+def _merge_stats(
+  n_a: torch.Tensor,
+  mu_a: torch.Tensor,
+  m2_a: torch.Tensor,
+  n_b: torch.Tensor,
+  mu_b: torch.Tensor,
+  m2_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Merges two (count, mean, M2) summaries, `a` covering the earlier values.
+
+  M2 is the sum of squared deviations from the mean, so std = sqrt(M2 / n).
+  This is the pairwise update of Chan et al.; it gives the same result as
+  update_running_stats and avoids the cancellation in E[x^2] - E[x]^2.
+  """
+  n = n_a + n_b
+  safe_n = n.clamp_min(1.0)
+  mu = (n_a * mu_a + n_b * mu_b) / safe_n
+  m2 = m2_a + m2_b + (mu_b - mu_a).square() * (n_a * n_b / safe_n)
+  return n, mu, m2
+
+
 def get_running_stats(
   values: torch.Tensor,
   masks: torch.Tensor,
@@ -153,10 +174,13 @@ def get_running_stats(
   segment_ids: torch.Tensor | None = None,
   initial_stats: (tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None) = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  """Computes cumulative running statistics patch-by-patch.
+  """Computes cumulative running statistics for every patch.
 
   For each variate, patch `i` gets stats computed from all unmasked values
   in patches 0 through i (inclusive). Statistics reset at segment boundaries.
+
+  The per-patch summaries are combined with a log-depth prefix scan instead of
+  one update per patch, so the number of tensor ops grows with log2(n), not n.
 
   Args:
     values: Input values. Shape: (b, v, n, p).
@@ -170,12 +194,12 @@ def get_running_stats(
   b, v, n, _ = values.shape
   device = values.device
 
-  if initial_stats is None:
-    init_n = torch.zeros((b, v), dtype=torch.float32, device=device)
-    init_mu = torch.zeros((b, v), dtype=torch.float32, device=device)
-    init_sigma = torch.zeros((b, v), dtype=torch.float32, device=device)
-  else:
-    init_n, init_mu, init_sigma = initial_stats
+  # Count, mean and std of each patch on its own.
+  empty = torch.zeros((b, v, n), dtype=torch.float32, device=device)
+  patch_n, patch_mu, patch_sigma = update_running_stats(
+    empty, empty, empty, values, masks
+  )
+  stats = (patch_n, patch_mu, patch_n * patch_sigma.square())
 
   # Determine segment reset points
   if segment_ids is None:
@@ -183,31 +207,44 @@ def get_running_stats(
   else:
     shifted = F.pad(segment_ids[:, :-1], (1, 0), value=-1)
     is_new_segment = segment_ids != shifted
+  # True where the summary already reaches back to a segment start, so nothing
+  # earlier may be merged into it.
+  closed = is_new_segment.unsqueeze(1).expand(b, v, n)
 
-  all_n = []
-  all_mu = []
-  all_sigma = []
-  cur_n, cur_mu, cur_sigma = init_n, init_mu, init_sigma
-
-  for i in range(n):
-    # Reset stats at new segments
-    reset = is_new_segment[:, i].unsqueeze(-1)  # (b, 1)  # pyrefly: ignore[bad-index]
-    cur_n = torch.where(reset, init_n, cur_n)
-    cur_mu = torch.where(reset, init_mu, cur_mu)
-    cur_sigma = torch.where(reset, init_sigma, cur_sigma)
-
-    cur_n, cur_mu, cur_sigma = update_running_stats(
-      cur_n, cur_mu, cur_sigma, values[:, :, i, :], masks[:, :, i, :]
+  # Hillis-Steele scan: after the round with step `offset`, patch i summarizes
+  # patches i - 2 * offset + 1 through i (or back to its segment start).
+  offset = 1
+  while offset < n:
+    merged = _merge_stats(
+      *(t[..., :-offset] for t in stats), *(t[..., offset:] for t in stats)
     )
-    all_n.append(cur_n)
-    all_mu.append(cur_mu)
-    all_sigma.append(cur_sigma)
+    stats = tuple(
+      torch.cat(
+        [t[..., :offset], torch.where(closed[..., offset:], t[..., offset:], m)],
+        dim=-1,
+      )
+      for t, m in zip(stats, merged)
+    )
+    closed = torch.cat(
+      [closed[..., :offset], closed[..., offset:] | closed[..., :-offset]], dim=-1
+    )
+    offset *= 2
 
-  return (
-    torch.stack(all_n, dim=2),
-    torch.stack(all_mu, dim=2),
-    torch.stack(all_sigma, dim=2),
-  )
+  running_n, running_mu, running_m2 = stats
+  if initial_stats is not None:
+    # Every segment starts from the initial stats.
+    init_n, init_mu, init_sigma = (t.unsqueeze(-1) for t in initial_stats)
+    running_n, running_mu, running_m2 = _merge_stats(
+      init_n,
+      init_mu,
+      init_n * init_sigma.square(),
+      running_n,
+      running_mu,
+      running_m2,
+    )
+
+  running_sigma = torch.sqrt(running_m2 / running_n.clamp_min(1.0))
+  return running_n, running_mu, running_sigma
 
 
 def revin(
