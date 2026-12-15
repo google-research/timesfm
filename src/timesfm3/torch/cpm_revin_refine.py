@@ -84,12 +84,30 @@ def cpm_iterative_revin_refine(
   )
   block_offset = torch.zeros((b,), dtype=torch.long, device=device)
 
+  # Until the first patch that is CPM in any batch row, each step below only
+  # copies the given stats and re-anchors on that patch's prediction. Start
+  # from the state those steps leave behind instead of running them one by
+  # one. In decode() this skips every context patch.
+  cpm_patches = patch_cpm_mask.any(dim=0).nonzero()
+  if cpm_patches.numel() == 0:
+    return revin_mu.clone(), revin_sigma.clone()
+  start = int(cpm_patches[0, 0])
+  if start > 0:
+    carry_n = revin_n[:, :, start - 1]
+    carry_mu = revin_mu[:, :, start - 1]
+    carry_sigma = revin_sigma[:, :, start - 1]
+    anchor_predicted_values = torch.clamp(
+      util.revin(median_logits[:, :, start - 1], carry_mu, carry_sigma, reverse=True),
+      -value_clip,
+      value_clip,
+    )
+
   refined_mu_list = []
   refined_sigma_list = []
 
   step_masks = torch.zeros((b, v, patch_len), dtype=torch.bool, device=device)
 
-  for i in range(n_patches):
+  for i in range(start, n_patches):
     actual_n = revin_n[:, :, i]
     actual_mu = revin_mu[:, :, i]
     actual_sigma = revin_sigma[:, :, i]
@@ -139,6 +157,10 @@ def cpm_iterative_revin_refine(
     refined_mu_list.append(out_mu)
     refined_sigma_list.append(out_sigma)
 
-  refined_mu = torch.stack(refined_mu_list, dim=2)
-  refined_sigma = torch.stack(refined_sigma_list, dim=2)
+  refined_mu = torch.cat(
+    [revin_mu[:, :, :start], torch.stack(refined_mu_list, dim=2)], dim=2
+  )
+  refined_sigma = torch.cat(
+    [revin_sigma[:, :, :start], torch.stack(refined_sigma_list, dim=2)], dim=2
+  )
   return refined_mu, refined_sigma
