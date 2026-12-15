@@ -30,6 +30,23 @@ class DecodeCache:
   value: torch.Tensor
 
 
+def _safe_sqrt(var: torch.Tensor) -> torch.Tensor:
+  """Square root whose gradient is finite where ``var`` is zero.
+
+  ``sqrt`` is finite at 0 but its derivative is not, so an exactly-zero
+  variance turns the backward pass into ``inf`` -> ``NaN`` while the forward
+  pass still looks healthy. Feeding a positive value into the root on the
+  unselected branch leaves the forward value at exactly 0.0 (``revin`` relies
+  on ``_TOLERANCE`` to fall back to 1.0) and makes that gradient 0.
+  """
+  positive = var > 0
+  return torch.where(
+      positive,
+      torch.sqrt(torch.where(positive, var, torch.ones_like(var))),
+      torch.zeros_like(var),
+  )
+
+
 def update_running_stats(
     n: torch.Tensor,
     mu: torch.Tensor,
@@ -54,7 +71,7 @@ def update_running_stats(
   )
   inc_var = inc_var_numerator / inc_n_safe
   inc_var = torch.where(inc_n == 0, 0.0, inc_var)
-  inc_sigma = torch.sqrt(inc_var)
+  inc_sigma = _safe_sqrt(inc_var)
 
   new_n = n + inc_n
   new_n_safe = torch.where(new_n == 0, 1.0, new_n)
@@ -69,7 +86,7 @@ def update_running_stats(
 
   new_var = (term1 + term2 + term3 + term4) / new_n_safe
   new_var = torch.where(new_n == 0, 0.0, new_var)
-  new_sigma = torch.sqrt(torch.clamp(new_var, min=0.0))
+  new_sigma = _safe_sqrt(torch.clamp(new_var, min=0.0))
 
   return (w := (new_n, new_mu, new_sigma), w)
 

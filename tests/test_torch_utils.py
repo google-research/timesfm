@@ -177,6 +177,33 @@ class TestUpdateRunningStats:
     assert new_mu.item() == pytest.approx(7.0)
     assert new_sigma.item() == pytest.approx(0.0)
 
+  def test_constant_input_gradient_is_finite(self):
+    """A constant patch has zero variance; backward must stay finite.
+
+    sqrt is finite at 0 but its derivative is not, so an exactly-zero variance
+    used to turn the backward pass into inf -> NaN while the forward pass
+    stayed healthy (the step was silently discarded). The forward value must
+    also stay exactly 0.0, because ``revin`` relies on ``_TOLERANCE`` to fall
+    back to 1.0.
+    """
+    for device in ("cpu", "cuda"):
+      if device == "cuda" and not torch.cuda.is_available():
+        continue
+      # 0.5 is exactly representable, so the variance is exactly zero on both
+      # backends (the CPU and CUDA reductions round differently for 0.025).
+      x = torch.full((2, 1, 8), 0.5, device=device, requires_grad=True)
+      mask = torch.zeros_like(x, dtype=torch.bool)
+      n0 = torch.zeros(2, 1, device=device)
+      mu0 = torch.zeros(2, 1, device=device)
+      sigma0 = torch.zeros(2, 1, device=device)
+
+      (_, _, new_sigma), _ = update_running_stats(n0, mu0, sigma0, x, mask)
+      new_sigma.sum().backward()
+
+      assert new_sigma.min().item() == 0.0, device
+      assert x.grad is not None
+      assert torch.isfinite(x.grad).all(), f"non-finite gradient on {device}"
+
 
 # ---------------------------------------------------------------------------
 # revin (Reversible Instance Normalization)

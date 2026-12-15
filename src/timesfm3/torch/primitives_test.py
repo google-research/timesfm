@@ -302,6 +302,30 @@ class UtilTest(unittest.TestCase):
       new_sigma[0, 0].item(), torch.std(x, unbiased=False).item(), places=6
     )
 
+  def test_update_running_stats_constant_patch_gradient_is_finite(self):
+    """An exactly-zero running variance must not poison the backward pass.
+
+    ``sqrt`` is finite at 0 but its derivative is not, so a constant patch
+    (e.g. a censored run reported at the detection limit) used to give NaN
+    gradients while the forward pass stayed finite. The forward value must
+    remain exactly 0.0, because ``revin`` relies on ``_TOLERANCE``.
+    """
+    for device in ("cpu", "cuda"):
+      if device == "cuda" and not torch.cuda.is_available():
+        continue
+      # 0.5 is exactly representable: the variance is exactly zero on both
+      # backends (the CPU and CUDA reductions round differently for 0.025).
+      x = torch.full((2, 1, 8), 0.5, device=device, requires_grad=True)
+      mask = torch.zeros_like(x, dtype=torch.bool)
+      zeros = torch.zeros(2, 1, device=device)
+
+      _, _, new_sigma = torch_util.update_running_stats(zeros, zeros, zeros, x, mask)
+      new_sigma.sum().backward()
+
+      self.assertEqual(new_sigma.min().item(), 0.0)
+      self.assertIsNotNone(x.grad)
+      self.assertTrue(torch.isfinite(x.grad).all(), f"non-finite gradient on {device}")
+
   def test_update_running_stats_multiple_batches_no_mask(self):
     x1 = torch.tensor([[[1.0, 2.0, 3.0]]])
     mask1 = torch.zeros_like(x1, dtype=torch.bool)
