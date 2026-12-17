@@ -39,6 +39,21 @@ class DecodeCache:
   value: Float[Array, "b n h d"]
 
 
+def _safe_sqrt(var):
+  """``jnp.sqrt`` whose gradient is finite where ``var`` is zero.
+
+  ``jnp.std`` has the same infinite derivative at a zero variance, so the
+  variance is computed first and its root guarded instead. The forward value
+  stays exactly 0.0.
+  """
+  positive = var > 0
+  return jnp.where(
+      positive,
+      jnp.sqrt(jnp.where(positive, var, jnp.ones_like(var))),
+      jnp.zeros_like(var),
+  )
+
+
 @jax.jit
 def update_running_stats(
   n: Float[Array, "b"],
@@ -56,24 +71,27 @@ def update_running_stats(
   inc_mu = jnp.where(
     inc_n == 0, 0.0, jnp.mean(x, axis=-1, keepdims=False, where=is_legit)
   )
-  inc_sigma = jnp.where(
-    inc_n == 0, 0.0, jnp.std(x, axis=-1, keepdims=False, where=is_legit)
+  inc_var = jnp.where(
+    inc_n == 0,
+    0.0,
+    jnp.sum(((x - inc_mu[..., None]) ** 2) * is_legit, axis=-1)
+    / jnp.where(inc_n == 0, 1.0, inc_n),
   )
+  inc_sigma = _safe_sqrt(inc_var)
   new_n = n + inc_n
   new_mu = jnp.where(new_n == 0, 0.0, (n * mu + inc_mu * inc_n) / new_n)
-  new_sigma = jnp.sqrt(
-    jnp.where(
-      new_n == 0,
-      0.0,
-      (
-        n * sigma * sigma
-        + inc_n * inc_sigma * inc_sigma
-        + n * (mu - new_mu) * (mu - new_mu)
-        + inc_n * (inc_mu - new_mu) * (inc_mu - new_mu)
-      )
-      / new_n,
+  new_var = jnp.where(
+    new_n == 0,
+    0.0,
+    (
+      n * sigma * sigma
+      + inc_n * inc_sigma * inc_sigma
+      + n * (mu - new_mu) * (mu - new_mu)
+      + inc_n * (inc_mu - new_mu) * (inc_mu - new_mu)
     )
+    / new_n,
   )
+  new_sigma = _safe_sqrt(new_var)
   return (w := (new_n, new_mu, new_sigma), w)
 
 
