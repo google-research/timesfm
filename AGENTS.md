@@ -26,7 +26,7 @@ Any agent that supports the open [Agent Skills standard](https://agentskills.io)
 
 If you are developing TimesFM itself (not using it), the source lives in:
 
-- `src/timesfm3/` — TimesFM 3.0 (PyTorch backend in `torch/`, MLX backend in `mlx/`)
+- `src/timesfm3/` — TimesFM 3.0 (PyTorch backend in `torch/`, MLX backend in `mlx/`, BigQuery backend in `bigquery/`)
 - `src/timesfm/` — TimesFM 2.5 (PyTorch and Flax)
 
 Archived v1/v2 code and notebooks are in `v1/`.
