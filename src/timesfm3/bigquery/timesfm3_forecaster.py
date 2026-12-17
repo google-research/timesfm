@@ -81,6 +81,8 @@ class ForecastOutput:
   asymmetric) prediction interval rather than the 9-decile quantile array,
   ``quantiles`` is always ``None`` and the interval bounds are exposed on
   ``prediction_interval_lower_bound`` and ``prediction_interval_upper_bound``.
+  Output arrays use ``np.float64`` (matching BigQuery ``FLOAT64``), whereas the
+  local PyTorch and MLX backends return ``np.float32``.
   """
 
   ts_id: str | None = None
@@ -425,9 +427,16 @@ def _build_forecast_sql(
 
   joined_select = ",\n  ".join(select_exprs)
   joined_args = ",\n    ".join(args)
+  where_clause = (
+    "WHERE time_series_type IS DISTINCT FROM 'history'\n"
+    "  OR COALESCE(ai_forecast_status, '') != ''\n"
+    if use_multivariate
+    else ""
+  )
   return (
     f"SELECT\n  {joined_select}\n"
     f"FROM AI.FORECAST(\n    {joined_args}\n)\n"
+    f"{where_clause}"
     "ORDER BY ts_id, forecast_timestamp"
   )
 
@@ -886,18 +895,29 @@ class TimesFM3Forecaster:
     )
     self._client.create_table(table)
 
-    job_config = bigquery.LoadJobConfig(
-      schema=schema,
-      source_format=bigquery.SourceFormat.PARQUET,
-      write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
-    )
-    load_job = self._client.load_table_from_file(
-      parquet_buf,
-      destination=table_ref,
-      location=self.location,
-      job_config=job_config,
-    )
-    load_job.result(timeout=self.query_timeout)
+    try:
+      job_config = bigquery.LoadJobConfig(
+        schema=schema,
+        source_format=bigquery.SourceFormat.PARQUET,
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+      )
+      load_job = self._client.load_table_from_file(
+        parquet_buf,
+        destination=table_ref,
+        location=self.location,
+        job_config=job_config,
+      )
+      load_job.result(timeout=self.query_timeout)
+    except BaseException:
+      try:
+        self._client.delete_table(table_ref, not_found_ok=True)
+      except Exception as cleanup_exc:  # noqa: BLE001 - do not mask load error
+        _LOGGER.warning(
+          "Failed to delete temporary BigQuery table %s after load error: %s",
+          table_ref,
+          cleanup_exc,
+        )
+      raise
     return table_ref
 
   def _execute_forecast(

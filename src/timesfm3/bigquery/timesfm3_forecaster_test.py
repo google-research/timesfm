@@ -117,6 +117,8 @@ class _FakeClient:
     self._rows_by_call = list(rows_by_call or [])
     self._anon_dest = anon_dest
     self.query_error: Exception | None = None
+    self.load_call_error: Exception | None = None
+    self.load_result_error: Exception | None = None
 
   def query(self, sql: str, location: str | None = None):
     self.queries.append((sql, location))
@@ -134,8 +136,10 @@ class _FakeClient:
   def load_table_from_file(
     self, file_obj, destination=None, location=None, job_config=None
   ):
+    if self.load_call_error is not None:
+      raise self.load_call_error
     self.loaded_parquet.append((file_obj.read(), destination, location, job_config))
-    return _FakeJob()
+    return _FakeJob(error=self.load_result_error)
 
   def delete_table(self, table_ref, not_found_ok=False):
     self.deleted_tables.append((table_ref, not_found_ok))
@@ -211,6 +215,7 @@ class TimesFM3BigQueryForecasterTest(unittest.TestCase):
     self.assertIn("model => 'TimesFM 3.0'", sql)
     self.assertIn("horizon => 3", sql)
     self.assertIn("confidence_level => 0.8", sql)
+    self.assertNotIn("WHERE time_series_type", sql)
     # User ts_id strings are never interpolated into SQL.
     self.assertNotIn("DROP TABLE", sql)
 
@@ -302,6 +307,11 @@ class TimesFM3BigQueryForecasterTest(unittest.TestCase):
     self.assertIn("context_window => 64", sql)
     self.assertIn("horizon => 2", sql)
     self.assertIn("confidence_level => 0.9", sql)
+    self.assertIn(
+      "WHERE time_series_type IS DISTINCT FROM 'history'\n"
+      "  OR COALESCE(ai_forecast_status, '') != ''",
+      sql,
+    )
     # Future rows (steps 4 and 5) must mask targets and past covariates to NULL.
     self.assertIn("(0, 4, NULL, NULL, NULL, 1.0)", sql)
     self.assertIn("(0, 5, NULL, NULL, NULL, 0.0)", sql)
@@ -547,6 +557,26 @@ class TimesFM3BigQueryForecasterTest(unittest.TestCase):
         forecaster.predict(np.array([1.0, 2.0, 3.0]), horizon=1)
 
     self.assertEqual(len(client.deleted_tables), 1)
+
+  @unittest.skipUnless(_HAS_PYARROW, "pyarrow is not installed")
+  def test_temp_table_deleted_on_load_failure(self):
+    for attr in ("load_call_error", "load_result_error"):
+      with self.subTest(failure_point=attr):
+        client = _FakeClient(project="my-proj")
+        setattr(client, attr, RuntimeError("upload failed"))
+        fake_bq = _make_fake_bigquery_module()
+        forecaster = TimesFM3Forecaster(
+          temp_dataset="scratch_ds", inline_max_bytes=1, client=client
+        )
+
+        with mock.patch.object(bq_mod, "_import_bigquery", return_value=fake_bq):
+          with self.assertRaisesRegex(RuntimeError, "upload failed"):
+            forecaster.predict(np.array([1.0, 2.0, 3.0]), horizon=1)
+
+        self.assertEqual(len(client.created_tables), 1)
+        self.assertEqual(
+          client.deleted_tables, [(client.created_tables[0].table_ref, True)]
+        )
 
   @unittest.skipUnless(_HAS_PYARROW, "pyarrow is not installed")
   def test_temp_table_parquet_masks_future_targets_and_past_covs(self):
