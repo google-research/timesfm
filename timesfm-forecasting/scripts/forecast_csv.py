@@ -135,11 +135,11 @@ def forecast_series(
     for i, col in enumerate(value_cols):
         results[col] = {
             "forecast": point[i].tolist(),
-            "lower_90": quantiles[i, :, 1].tolist(),  # 10th percentile
-            "lower_80": quantiles[i, :, 2].tolist(),  # 20th percentile
-            "median": quantiles[i, :, 5].tolist(),  # 50th percentile
-            "upper_80": quantiles[i, :, 8].tolist(),  # 80th percentile
-            "upper_90": quantiles[i, :, 9].tolist(),  # 90th percentile
+            "q10": quantiles[i, :, 1].tolist(),  # 10th percentile
+            "q20": quantiles[i, :, 2].tolist(),  # 20th percentile
+            "q50": quantiles[i, :, 5].tolist(),  # 50th percentile
+            "q80": quantiles[i, :, 8].tolist(),  # 80th percentile
+            "q90": quantiles[i, :, 9].tolist(),  # 90th percentile
         }
 
     return results
@@ -173,11 +173,11 @@ def write_csv_output(
                 "series": col,
                 "step": h + 1,
                 "forecast": data["forecast"][h],
-                "lower_90": data["lower_90"][h],
-                "lower_80": data["lower_80"][h],
-                "median": data["median"][h],
-                "upper_80": data["upper_80"][h],
-                "upper_90": data["upper_90"][h],
+                "q10": data["q10"][h],
+                "q20": data["q20"][h],
+                "q50": data["q50"][h],
+                "q80": data["q80"][h],
+                "q90": data["q90"][h],
             }
             if isinstance(future_dates[0], (pd.Timestamp,)):
                 row["date"] = future_dates[h]

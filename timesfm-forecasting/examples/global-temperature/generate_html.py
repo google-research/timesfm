@@ -210,7 +210,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
                 <div class="legend-item">
                     <div class="legend-color" style="background: rgba(239, 68, 68, 0.25);"></div>
-                    <span>80% CI</span>
+                    <span>80% PI</span>
                 </div>
             </div>
         </div>
@@ -295,7 +295,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             order: 10,
                         }},
                         {{
-                            label: '90% CI Lower',
+                            label: '80% PI Lower',
                             data: [],
                             borderColor: 'transparent',
                             backgroundColor: 'rgba(239, 68, 68, 0.08)',
@@ -305,7 +305,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             order: 5,
                         }},
                         {{
-                            label: '90% CI Upper',
+                            label: '80% PI Upper',
                             data: [],
                             borderColor: 'transparent',
                             backgroundColor: 'rgba(239, 68, 68, 0.08)',
@@ -315,7 +315,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             order: 5,
                         }},
                         {{
-                            label: '80% CI Lower',
+                            label: '60% PI Lower',
                             data: [],
                             borderColor: 'transparent',
                             backgroundColor: 'rgba(239, 68, 68, 0.2)',
@@ -325,7 +325,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             order: 6,
                         }},
                         {{
-                            label: '80% CI Upper',
+                            label: '60% PI Upper',
                             data: [],
                             borderColor: 'transparent',
                             backgroundColor: 'rgba(239, 68, 68, 0.2)',
