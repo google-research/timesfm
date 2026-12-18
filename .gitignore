@@ -27,3 +27,11 @@ uv.lock
 development_setup.md
 debug.log
 *.log
+
+# Python virtual environment created in the repo root
+/bin/
+/lib/
+/lib64
+/share/
+/pyvenv.cfg
+/.lock

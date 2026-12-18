@@ -135,7 +135,10 @@ def update_running_stats(
   new_n = n + inc_n
   safe_new_n = new_n.clamp_min(1.0)
   new_mu = (n * mu + inc_sum) / safe_new_n
-  new_sigma = torch.sqrt(
+  # _safe_sqrt: a zero variance (e.g. solar generation at night) must give a
+  # zero gradient, not inf/NaN, when this runs on model outputs in the CPM
+  # RevIN refinement during training. Forward values are unchanged.
+  new_sigma = _safe_sqrt(
     (
       n * sigma.square()
       + inc_n * inc_var
@@ -144,6 +147,14 @@ def update_running_stats(
     ) / safe_new_n
   )
   return new_n, new_mu, new_sigma
+
+
+def _safe_sqrt(v: torch.Tensor) -> torch.Tensor:
+  """sqrt(v) for v >= 0 whose gradient is 0 (not inf/NaN) where v == 0."""
+  pos = v > 0
+  return torch.where(
+    pos, torch.sqrt(torch.where(pos, v, torch.ones_like(v))), torch.zeros_like(v)
+  )
 
 
 def get_running_stats(
@@ -237,11 +248,17 @@ def revin(
     sigma = sigma.unsqueeze(-1).unsqueeze(-1)
   else:
     raise ValueError(f"Unsupported shapes for x and mu: {x.shape}, {mu.shape}.")
-  safe_sigma = _make_safe_for_division(sigma)
   if reverse:
-    return x * safe_sigma + mu
+    # Denormalize with the raw sigma. Local revert of upstream PR #528, which
+    # used the division guard (sigma -> 1.0 when sigma < _TOLERANCE) here too.
+    # For a series that is flat just before the forecast, that adds the model's
+    # normalized output in the data's raw units, so the forecast depends on the
+    # units (e.g. +-1 kW jumps on a ~0.001 kW circuit). On the HomeC backtest,
+    # where 25% of windows end flat, it raised base-model scaled MAE from
+    # 0.3873 to 0.4061. With raw sigma, a flat series forecasts flat at mu.
+    return x * sigma + mu
   else:
-    return (x - mu) / safe_sigma
+    return (x - mu) / _make_safe_for_division(sigma)
 
 
 def get_output_patch_via_roll(

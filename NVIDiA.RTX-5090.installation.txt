@@ -1,0 +1,42 @@
+#2026-10-25:: 
+# The TimesFM 3 model has 330 million parameters, making it small compared to large language models, and it was pre-trained on over a trillion real and synthetic time points according to Google Research.
+echo 'Install NVIDIA Studio Driver version 617.42 (released October 6, 2026).'
+read -p "First disable Secure Boot in the BIOS and !"
+sudo apt update && sudo apt upgrade -y
+sudo apt remove --purge nvidia* -y
+sudo apt autoremove -y
+sudo apt install build-essential linux-headers-$(uname -r) gcc make dkms -y
+# Install Blacklist Nouveau driver
+sudo bash -c 'echo "blacklist nouveau" > /etc/modprobe.d/blacklist-nouveau.conf'
+sudo bash -c 'echo "options nouveau modeset=0" >> /etc/modprobe.d/blacklist-nouveau.conf'
+sudo update-initramfs -u
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-ubuntu2404.pin
+sudo mv cuda-ubuntu2404.pin /etc/apt/preferences.d/cuda-repository-pin-600
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt update
+sudo apt install -y nvidia-driver-570-open cuda-toolkit-12-8
+echo 'export PATH=/usr/local/cuda-12.8/bin${PATH:+:${PATH}}' >> ~/.bashrc
+echo 'export LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}' >> ~/.bashrc
+source ~/.bashrc
+nvcc --version
+sudo apt install python3-pip python3-venv -y  # 3.12
+python3 -m venv venv
+source venv/bin/activate
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu130
+python3 -c "import torch; print('CUDA Available:', torch.cuda.is_available()); print('Device Name:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'None')"
+# ...
+deactivate
+################################# Execute timesFM-3 on local datafiles.
+cd ~
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source ~/.bashrc
+git clone https://github.com/google-research/timesfm.git
+#uv venv				# once
+source .venv/bin/activate
+#uv pip install -e .[torch]		# once
+gedit forecast.py	# change the csv file path and column name; conform the csv file...
+#python3 -m ensurepip --upgrade		# once
+#python3 -m pip install pandas matplotlib	# once
+python3 forecast.py
+# VERDICT: ✅ System is ready for TimesFM 2.5 (200M) (GPU mode) Recommended: per_core_batch_size=256
