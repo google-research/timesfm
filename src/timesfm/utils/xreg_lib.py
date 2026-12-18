@@ -405,8 +405,14 @@ class BatchedInContextXRegBase:
       x_train.append(_repeat(ohe, self.train_lens))
       x_test.append(_repeat(ohe, self.test_lens))
 
-    x_train = np.concatenate(x_train, axis=1)
-    x_test = np.concatenate(x_test, axis=1)
+    if x_train:
+      x_train = np.concatenate(x_train, axis=1)
+      x_test = np.concatenate(x_test, axis=1)
+    else:
+      # No covariates at all: keep zero-column matrices so that the intercept
+      # (if any) is the only predictor.
+      x_train = np.zeros((sum(self.train_lens), 0))
+      x_test = np.zeros((sum(self.test_lens), 0))
 
     if use_intercept:
       x_train = np.pad(x_train, ((0, 0), (1, 0)), constant_values=1.0)

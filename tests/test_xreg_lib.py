@@ -88,3 +88,33 @@ def test_fit_preserves_targets_without_predictors_when_subsampling(max_rows_per_
   np.testing.assert_array_equal(targets, [1.0, 2.0, 3.0, 0.0])
   assert x_train.shape == (4, 0)
   assert x_test.shape == (2, 0)
+
+
+@pytest.mark.parametrize("use_intercept", [True, False])
+def test_create_covariate_matrix_without_any_covariates(use_intercept):
+  model = xreg_lib.BatchedInContextXRegLinear(
+    targets=[[1.0, 2.0, 3.0], [4.0, 5.0]],
+    train_lens=[3, 2],
+    test_lens=[2, 1],
+  )
+
+  targets, x_train, x_test = model.create_covariate_matrix(use_intercept=use_intercept)
+
+  ncols = 1 if use_intercept else 0
+  np.testing.assert_array_equal(targets, [1.0, 2.0, 3.0, 4.0, 5.0])
+  assert x_train.shape == (5, ncols)
+  assert x_test.shape == (3, ncols)
+  np.testing.assert_array_equal(x_train, np.ones((5, ncols)))
+  np.testing.assert_array_equal(x_test, np.ones((3, ncols)))
+
+
+def test_fit_without_any_covariates_uses_intercept_only():
+  model = xreg_lib.BatchedInContextXRegLinear(
+    targets=[[1.0, 2.0, 3.0]],
+    train_lens=[3],
+    test_lens=[2],
+  )
+
+  outputs = model.fit()
+
+  np.testing.assert_allclose(outputs[0], [2.0, 2.0], rtol=1e-5)
