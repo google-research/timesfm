@@ -270,14 +270,13 @@ class MultiHeadAttention(nn.Module):
     if decode_cache is not None:
       _, decode_cache_size, _, _ = decode_cache.value.shape
 
-      start = decode_cache.next_index[0]
-      end = start + n_patches
-
-      # Perform a single, vectorized slice assignment for the entire batch.
-      # This is vastly more efficient than a Python for-loop.
-
-      decode_cache.key[:, start:end] = key
-      decode_cache.value[:, start:end] = value
+      # Use index_copy_ with a tensor index instead of a slice backed by a 0-D
+      # tensor, which triggers Tensor.item() graph breaks under torch.compile.
+      cache_indices = torch.arange(
+        n_patches, device=key.device, dtype=torch.long
+      ) + decode_cache.next_index[0].to(torch.long)
+      decode_cache.key.index_copy_(1, cache_indices, key)
+      decode_cache.value.index_copy_(1, cache_indices, value)
 
       key = decode_cache.key
       value = decode_cache.value
