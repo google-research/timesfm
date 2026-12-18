@@ -14,6 +14,8 @@
 
 """TimesFM API."""
 
+import logging
+
 from .configs import ForecastConfig as ForecastConfig
 
 # Optional backends (PyTorch, Flax) may be absent when the matching extra
@@ -21,6 +23,8 @@ from .configs import ForecastConfig as ForecastConfig
 # import error so that touching such a backend explains what actually went
 # wrong instead of raising a bare `AttributeError` (see #318 and #287).
 _BACKEND_IMPORT_ERRORS: dict[str, ImportError] = {}
+
+_root_handlers = tuple(logging.root.handlers)
 
 try:
   from .timesfm_2p5 import timesfm_2p5_torch
@@ -42,6 +46,17 @@ try:
 except ImportError as exc:
   _BACKEND_IMPORT_ERRORS["TimesFM3Forecaster"] = exc
   _BACKEND_IMPORT_ERRORS["TimesFM3Torch"] = exc
+
+
+def _restore_root_handlers(root_handlers):
+  """Removes handlers added as a side effect of optional imports."""
+  for handler in tuple(logging.root.handlers):
+    if handler not in root_handlers:
+      logging.root.removeHandler(handler)
+
+
+_restore_root_handlers(_root_handlers)
+del _restore_root_handlers, _root_handlers
 
 _BACKEND_INSTALL_HINTS = {
   "TimesFM_2p5_200M_torch": 'pip install "timesfm[torch]"',
