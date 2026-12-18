@@ -455,7 +455,10 @@ class TimesFM_2p5_200M_torch(
         scaled_inputs = inputs / magnitude
         mu = torch.mean(scaled_inputs, dim=-1, keepdim=True) * magnitude
         sigma = torch.std(scaled_inputs, dim=-1, keepdim=True) * magnitude
-        inputs = revin(inputs, mu, sigma, reverse=False)
+        # Normalize without revin: its tolerance would leave series with
+        # sigma < 1e-6 unscaled. Only a constant series keeps sigma = 1.
+        sigma = torch.where(sigma > 0, sigma, 1.0)
+        inputs = (inputs - mu) / sigma
       else:
         mu, sigma = None, None
 
@@ -517,7 +520,7 @@ class TimesFM_2p5_200M_torch(
           )
 
       if fc.normalize_inputs:
-        full_forecast = revin(full_forecast, mu, sigma, reverse=True)
+        full_forecast = full_forecast * sigma[..., None] + mu[..., None]
 
       if is_positive is not None:
         full_forecast = torch.where(
