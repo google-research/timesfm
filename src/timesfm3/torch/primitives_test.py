@@ -16,6 +16,7 @@
 
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -25,6 +26,27 @@ from . import dense as torch_dense
 from . import normalization as torch_norm
 from . import transformations as torch_trans
 from . import util as torch_util
+
+
+def _running_stats_one_patch_at_a_time(values, masks, segment_ids, initial_stats):
+  """The previous get_running_stats: one update_running_stats call per patch."""
+  b, v, n, _ = values.shape
+  if initial_stats is None:
+    zeros = torch.zeros((b, v), dtype=values.dtype)
+    initial_stats = (zeros, zeros, zeros)
+  if segment_ids is None:
+    is_new_segment = torch.zeros((b, n), dtype=torch.bool)
+  else:
+    shifted = torch.nn.functional.pad(segment_ids[:, :-1], (1, 0), value=-1)
+    is_new_segment = segment_ids != shifted
+  cur = initial_stats
+  outputs = []
+  for i in range(n):
+    reset = is_new_segment[:, i].unsqueeze(-1)
+    cur = tuple(torch.where(reset, s0, s) for s0, s in zip(initial_stats, cur))
+    cur = torch_util.update_running_stats(*cur, values[:, :, i], masks[:, :, i])
+    outputs.append(cur)
+  return tuple(torch.stack(stat, dim=2) for stat in zip(*outputs))
 
 
 class TransformationsTest(unittest.TestCase):
@@ -431,6 +453,61 @@ class UtilTest(unittest.TestCase):
     expected_sigma = torch.tensor([[[1.0, 2.236068]]])
     np.testing.assert_allclose(mu.numpy(), expected_mu.numpy(), atol=1e-6)
     np.testing.assert_allclose(sigma.numpy(), expected_sigma.numpy(), atol=1e-6)
+
+  def test_get_running_stats_matches_patch_by_patch_updates(self):
+    torch.manual_seed(0)
+    b, v, n, p = 3, 2, 37, 8
+    values = torch.randn(b, v, n * p).cumsum(-1).reshape(b, v, n, p)
+    masks = torch.rand(b, v, n, p) < 0.2
+    masks[0, :, :10] = True  # left padding
+    masks[1, :, 20] = True  # a fully masked patch
+    segment_ids = torch.tensor([[0] * 37, [0] * 12 + [1] * 25, [0] * 5 + [1] * 32])
+    initial_stats = (
+      torch.full((b, v), 16.0),
+      torch.randn(b, v),
+      torch.rand(b, v) + 0.5,
+    )
+
+    for segments, initial in [
+      (None, None),
+      (segment_ids, None),
+      (None, initial_stats),
+      (segment_ids, initial_stats),
+    ]:
+      expected = _running_stats_one_patch_at_a_time(values, masks, segments, initial)
+      actual = torch_util.get_running_stats(
+        values, masks, segment_ids=segments, initial_stats=initial
+      )
+      torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+      torch.testing.assert_close(actual[1], expected[1], rtol=1e-5, atol=1e-5)
+      torch.testing.assert_close(actual[2], expected[2], rtol=1e-5, atol=1e-5)
+
+  def test_get_running_stats_is_accurate_far_from_zero(self):
+    # Running sums of x and x**2 lose the std of a series at a large level in
+    # float32. Check against a float64 reference instead.
+    torch.manual_seed(0)
+    level = 1e5
+    values = level + torch.randn(2, 1, 64 * 32).cumsum(-1).reshape(2, 1, 64, 32)
+    masks = torch.zeros_like(values, dtype=torch.bool)
+    masks[0, :, :16] = True
+    expected = _running_stats_one_patch_at_a_time(values.double(), masks, None, None)
+    actual = torch_util.get_running_stats(values, masks)
+    tolerance = 4 * torch.finfo(torch.float32).eps * level
+    for actual_stat, expected_stat in zip(actual[1:], expected[1:]):
+      torch.testing.assert_close(
+        actual_stat.double(), expected_stat, rtol=0, atol=tolerance
+      )
+
+  def test_get_running_stats_updates_all_patches_at_once(self):
+    # One update_running_stats call covers every patch; the patches are then
+    # combined in log2(n) rounds rather than one update per patch.
+    values = torch.randn(2, 1, 100, 8)
+    masks = torch.zeros_like(values, dtype=torch.bool)
+    with mock.patch.object(
+      torch_util, "update_running_stats", wraps=torch_util.update_running_stats
+    ) as update:
+      torch_util.get_running_stats(values, masks)
+    self.assertEqual(update.call_count, 1)
 
 
 if __name__ == "__main__":

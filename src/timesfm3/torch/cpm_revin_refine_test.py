@@ -15,6 +15,7 @@
 """Tests for PyTorch cpm_iterative_revin_refine."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -116,6 +117,49 @@ class CpmRevinRefineTest(unittest.TestCase):
       self.assertTrue(torch.isfinite(refined_mu).all().item())
       self.assertTrue(torch.isfinite(refined_sigma).all().item())
       self.assertTrue((refined_sigma > 0).all().item())
+
+  def test_patches_before_first_cpm_patch_are_skipped(self):
+    # decode() marks only the horizon patches as CPM. The context patches
+    # before them only copy their stats, so the loop should start at the first
+    # CPM patch and give the same result as visiting every patch.
+    b, v, n, start = 2, 3, 12, 8
+    rolls, patch_len, num_q = 2, 4, 3
+    torch.manual_seed(0)
+    raw_logits = torch.randn(b + 1, v, n, rolls * patch_len * num_q)
+    revin_n = torch.full((b + 1, v, n), 10.0)
+    revin_mu = torch.randn(b + 1, v, n)
+    revin_sigma = torch.rand(b + 1, v, n) + 0.5
+    patch_cpm_mask = torch.zeros((b + 1, n), dtype=torch.bool)
+    patch_cpm_mask[:, start:] = True
+    # An extra row that is CPM from patch 0 makes the loop visit every patch.
+    patch_cpm_mask[b, :] = True
+    kwargs = {
+      "median_q_idx": num_q // 2,
+      "rolls": rolls,
+      "patch_len": patch_len,
+      "num_quantiles": num_q,
+    }
+
+    full_mu, full_sigma = torch_lib.cpm_iterative_revin_refine(
+      raw_logits, revin_n, revin_mu, revin_sigma, patch_cpm_mask, **kwargs
+    )
+    with mock.patch.object(
+      torch_lib.util,
+      "update_running_stats",
+      wraps=torch_lib.util.update_running_stats,
+    ) as update:
+      refined_mu, refined_sigma = torch_lib.cpm_iterative_revin_refine(
+        raw_logits[:b],
+        revin_n[:b],
+        revin_mu[:b],
+        revin_sigma[:b],
+        patch_cpm_mask[:b],
+        **kwargs,
+      )
+
+    self.assertEqual(update.call_count, n - start)
+    torch.testing.assert_close(refined_mu, full_mu[:b])
+    torch.testing.assert_close(refined_sigma, full_sigma[:b])
 
 
 if __name__ == "__main__":
