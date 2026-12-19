@@ -38,7 +38,8 @@ class TimesFM3Evaluator(TimesFM3Forecaster):
   - Enforces padding_mode="none" and use_znorm=False.
   - Implements automatic variate chunking (<= _MAX_VARIATES_PER_FORWARD variates per forward pass) 
     for high-dimensional multivariate inputs.
-  - Supports univariate mode (univariate=True) unrolling channels into independent series.
+  - Supports univariate mode (univariate=True) unrolling channels into independent
+    series; non-None covariates are not supported in this mode.
   - Delegates batch forecasting, cross-variate attention, quantile sorting, symmetric
     averaging, and non-negativity clamping directly to TimesFM3Forecaster.
   """
@@ -58,7 +59,23 @@ class TimesFM3Evaluator(TimesFM3Forecaster):
     padding_mode: str = "none",
     univariate: bool = False,
   ) -> Iterator[ForecastOutput]:
-    """Runs inference on a batch of time series with official benchmark defaults & chunking."""
+    """Runs inference on a batch of time series with official benchmark defaults & chunking.
+
+    Raises:
+      ValueError: If ``univariate=True`` and ``past_only_covariates`` or
+        ``past_future_covariates`` contains any non-``None`` entry.
+    """
+    if univariate:
+      for name, values in (
+        ("past_only_covariates", past_only_covariates),
+        ("past_future_covariates", past_future_covariates),
+      ):
+        if values is not None and any(cov is not None for cov in values):
+          raise ValueError(
+            f"{name} is not supported when univariate=True."
+            " Pass univariate=False to use covariates."
+          )
+
     num_original_ts = len(contexts)
     original_ts_ids = (
       list(ts_ids) if ts_ids is not None else [None] * num_original_ts

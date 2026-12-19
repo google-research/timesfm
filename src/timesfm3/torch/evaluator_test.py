@@ -196,6 +196,120 @@ class TimesFM3EvaluatorUnivariateTest(unittest.TestCase):
     self.assertIsNone(outs[0].quantiles)
     self.assertEqual(outs[0].forecast.shape, (_HORIZON,))
 
+  def test_univariate_rejects_past_only_covariates(self):
+    ctx = np.zeros(10, dtype=np.float32)
+    cov = np.ones(10, dtype=np.float32)
+    cases = [
+      ("single", [ctx], [cov]),
+      ("mixed_with_none", [ctx, ctx], [None, cov]),
+    ]
+    for label, contexts, past_only in cases:
+      with self.subTest(label):
+        self.parent.reset_mock()
+        with self.assertRaisesRegex(
+          ValueError, r"past_only_covariates.*univariate=True"
+        ):
+          list(
+            self.evaluator.predict_batch(
+              contexts,
+              horizon=_HORIZON,
+              past_only_covariates=past_only,
+              univariate=True,
+            )
+          )
+        self.parent.assert_not_called()
+
+  def test_univariate_rejects_past_future_covariates(self):
+    ctx = np.zeros(10, dtype=np.float32)
+    cov = np.ones(10 + _HORIZON, dtype=np.float32)
+    cases = [
+      ("single", [ctx], [cov]),
+      ("mixed_with_none", [ctx, ctx], [None, cov]),
+    ]
+    for label, contexts, past_future in cases:
+      with self.subTest(label):
+        self.parent.reset_mock()
+        with self.assertRaisesRegex(
+          ValueError, r"past_future_covariates.*univariate=True"
+        ):
+          list(
+            self.evaluator.predict_batch(
+              contexts,
+              horizon=_HORIZON,
+              past_future_covariates=past_future,
+              univariate=True,
+            )
+          )
+        self.parent.assert_not_called()
+
+  def test_univariate_rejects_covariates_with_empty_contexts(self):
+    cov = np.ones(10, dtype=np.float32)
+    for name in ("past_only_covariates", "past_future_covariates"):
+      with self.subTest(name):
+        self.parent.reset_mock()
+        with self.assertRaisesRegex(ValueError, rf"{name}.*univariate=True"):
+          list(
+            self.evaluator.predict_batch(
+              [], horizon=_HORIZON, univariate=True, **{name: [cov]}
+            )
+          )
+        self.parent.assert_not_called()
+
+  def test_univariate_allows_all_none_covariates(self):
+    contexts = [np.zeros(10, dtype=np.float32), np.zeros(10, dtype=np.float32)]
+    self.parent.return_value = _fake_outputs(2)
+
+    outs = list(
+      self.evaluator.predict_batch(
+        contexts,
+        horizon=_HORIZON,
+        past_only_covariates=[None, None],
+        past_future_covariates=[None, None],
+        univariate=True,
+      )
+    )
+
+    self.parent.assert_called_once()
+    kwargs = self.parent.call_args.kwargs
+    self.assertIsNone(kwargs["past_only_covariates"])
+    self.assertIsNone(kwargs["past_future_covariates"])
+    self.assertEqual(len(outs), 2)
+
+  def test_univariate_empty_contexts_with_empty_covariates_yields_nothing(self):
+    outs = list(
+      self.evaluator.predict_batch(
+        [],
+        horizon=_HORIZON,
+        past_only_covariates=[],
+        past_future_covariates=[],
+        univariate=True,
+      )
+    )
+    self.assertEqual(outs, [])
+    self.parent.assert_not_called()
+
+  def test_univariate_false_forwards_covariates(self):
+    contexts = [np.zeros(10, dtype=np.float32)]
+    past_only = [np.ones(10, dtype=np.float32)]
+    past_future = [np.ones(10 + _HORIZON, dtype=np.float32)]
+    self.parent.return_value = _fake_outputs(1)
+
+    outs = list(
+      self.evaluator.predict_batch(
+        contexts,
+        horizon=_HORIZON,
+        past_only_covariates=past_only,
+        past_future_covariates=past_future,
+        univariate=False,
+      )
+    )
+
+    self.parent.assert_called_once()
+    kwargs = self.parent.call_args.kwargs
+    self.assertIs(kwargs["past_only_covariates"], past_only)
+    self.assertIs(kwargs["past_future_covariates"], past_future)
+    self.assertEqual(len(outs), 1)
+
 
 _CONTEXT_LEN = 16
 
