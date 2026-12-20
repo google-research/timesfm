@@ -379,6 +379,32 @@ class TimesFM3EvaluatorChunkingTest(unittest.TestCase):
     np.testing.assert_array_equal(outs[0].forecast[:, 0], np.arange(40))
     np.testing.assert_array_equal(outs[1].forecast[:, 0], 100.0 + np.arange(40))
 
+  def test_chunking_rejects_mismatched_target_counts_before_parent_call(self):
+    for counts in ((40, 41), (41, 40)):
+      with self.subTest(counts=counts):
+        self.parent.reset_mock()
+        contexts = [_rows(count, _CONTEXT_LEN) for count in counts]
+
+        with self.assertRaisesRegex(ValueError, "same number of target variates"):
+          list(self.evaluator.predict_batch(contexts, horizon=_HORIZON))
+
+        self.parent.assert_not_called()
+
+  def test_covariate_triggered_chunking_rejects_mismatched_target_counts(self):
+    contexts = [_rows(2, _CONTEXT_LEN), _rows(3, _CONTEXT_LEN)]
+    past_future = [_rows(40, _CONTEXT_LEN + _HORIZON)] * 2
+
+    with self.assertRaisesRegex(ValueError, "same number of target variates"):
+      list(
+        self.evaluator.predict_batch(
+          contexts,
+          horizon=_HORIZON,
+          past_future_covariates=past_future,
+        )
+      )
+
+    self.parent.assert_not_called()
+
 
 if __name__ == "__main__":
   unittest.main()
