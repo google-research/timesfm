@@ -58,7 +58,10 @@ class TimesFM3Evaluator(TimesFM3Forecaster):
     padding_mode: str = "none",
     univariate: bool = False,
   ) -> Iterator[ForecastOutput]:
-    """Runs inference on a batch of time series with official benchmark defaults & chunking."""
+    """Runs inference with official benchmark defaults and variate chunking.
+
+    Unless univariate=True, contexts must have the same number of target variates.
+    """
     num_original_ts = len(contexts)
     original_ts_ids = (
       list(ts_ids) if ts_ids is not None else [None] * num_original_ts
@@ -139,6 +142,13 @@ class TimesFM3Evaluator(TimesFM3Forecaster):
     total_variates = num_targets_in + num_pf + num_po
 
     if total_variates > _MAX_VARIATES_PER_FORWARD:
+      for idx, ctx in enumerate(contexts_2d):
+        if ctx.shape[0] != num_targets_in:
+          raise ValueError(
+            "All contexts must have the same number of target variates, but"
+            f" contexts[0] has {num_targets_in} and contexts[{idx}] has"
+            f" {ctx.shape[0]}."
+          )
       rng = np.random.default_rng(42)
       # Step 1a: Subsample future covariates to at most 31 slots.
       max_pf = min(num_pf, _MAX_VARIATES_PER_FORWARD - 1)
