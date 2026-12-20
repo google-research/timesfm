@@ -139,6 +139,15 @@ class TimesFM3Evaluator(TimesFM3Forecaster):
     total_variates = num_targets_in + num_pf + num_po
 
     if total_variates > _MAX_VARIATES_PER_FORWARD:
+      # Slicing to the first series' target count can hide a mismatch from
+      # the parent forecaster and silently drop targets from later series.
+      for idx, ctx in enumerate(contexts_2d):
+        if ctx.shape[0] != num_targets_in:
+          raise ValueError(
+            "All contexts must have the same number of target variates, but"
+            f" contexts[0] has {num_targets_in} and contexts[{idx}] has {ctx.shape[0]}."
+          )
+
       rng = np.random.default_rng(42)
       # Step 1a: Subsample future covariates to at most 31 slots.
       max_pf = min(num_pf, _MAX_VARIATES_PER_FORWARD - 1)

@@ -274,6 +274,14 @@ class TimesFM3EvaluatorChunkingTest(unittest.TestCase):
       [o.forecast.shape for o in outs], [(3, _HORIZON), (2, _HORIZON)]
     )
 
+  def test_chunking_rejects_extra_targets_in_later_series(self):
+    contexts = [_rows(40, _CONTEXT_LEN), _rows(41, _CONTEXT_LEN)]
+
+    with self.assertRaisesRegex(ValueError, "same number of target variates"):
+      list(self.evaluator.predict_batch(contexts, horizon=_HORIZON))
+
+    self.parent.assert_not_called()
+
   def test_targets_are_split_into_chunks_and_padding_is_trimmed(self):
     context = _rows(40, _CONTEXT_LEN)
 
