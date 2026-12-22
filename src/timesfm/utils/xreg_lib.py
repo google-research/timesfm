@@ -382,7 +382,11 @@ class BatchedInContextXRegBase:
 
       # Normalize for robustness.
       x_mean = np.mean(x_train, axis=0, keepdims=True)
-      x_std = np.where((w := np.std(x_train, axis=0, keepdims=True)) > _TOL, w, 1.0)
+      # The tolerance shrinks with the covariate, so one in small units is still
+      # scaled up. Otherwise the pseudo-inverse in `fit` drops its column.
+      x_max = np.max(np.abs(x_train), axis=0, keepdims=True, initial=0.0)
+      x_tol = _TOL * np.minimum(x_max, 1.0)
+      x_std = np.where((w := np.std(x_train, axis=0, keepdims=True)) > x_tol, w, 1.0)
       x_train = [(x_train - x_mean) / x_std]
       x_test = [(x_test - x_mean) / x_std]
 
