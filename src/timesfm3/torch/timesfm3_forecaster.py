@@ -522,6 +522,9 @@ class TimesFM3Forecaster:
       else [None] * num_original_ts
     )
 
+    # Z-normalize in float64: a small signal on a large level, such as 1e8 plus
+    # a sine, would be rounded away by an earlier cast to float32.
+    dtype = np.float64 if use_znorm else np.float32
     contexts_2d: list[np.ndarray] = []
     po_2d: list[np.ndarray | None] = []
     pf_2d: list[np.ndarray | None] = []
@@ -547,11 +550,11 @@ class TimesFM3Forecaster:
           raise ValueError(
             f"{name}[{idx}] must be a 1D or 2D array with time length {expected_length}."
           )
-      target_clean = np.atleast_2d(np.array(ctx, dtype=np.float32))
+      target_clean = np.atleast_2d(np.array(ctx, dtype=dtype))
       po = po_cov_list[idx]
-      po_arr = np.atleast_2d(np.array(po, dtype=np.float32)) if po is not None else None
+      po_arr = np.atleast_2d(np.array(po, dtype=dtype)) if po is not None else None
       pf = pf_cov_list[idx]
-      pf_arr = np.atleast_2d(np.array(pf, dtype=np.float32)) if pf is not None else None
+      pf_arr = np.atleast_2d(np.array(pf, dtype=dtype)) if pf is not None else None
 
       isnan = np.isnan(target_clean).all(axis=0)
       if isnan.all():
@@ -790,6 +793,7 @@ class TimesFM3Forecaster:
         all_raw_outputs = (ys_pos - ys_neg) / 2
 
     if use_znorm:
+      all_raw_outputs = all_raw_outputs.astype(np.float64)
       for i in range(all_raw_outputs.shape[0]):
         stats = znorm_per_example[i]
         for r in range(num_targets_in):
