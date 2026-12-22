@@ -88,3 +88,36 @@ def test_fit_preserves_targets_without_predictors_when_subsampling(max_rows_per_
   np.testing.assert_array_equal(targets, [1.0, 2.0, 3.0, 0.0])
   assert x_train.shape == (4, 0)
   assert x_test.shape == (2, 0)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-6, 1e-9])
+def test_fit_does_not_depend_on_covariate_units(scale):
+  covariate = np.random.default_rng(0).normal(size=110)
+  targets = 3.0 * covariate + 5.0
+  scaled = covariate * scale
+
+  outputs = xreg_lib.BatchedInContextXRegLinear(
+    targets=[targets[:100]],
+    train_lens=[100],
+    test_lens=[10],
+    train_dynamic_numerical_covariates={"x": [scaled[:100]]},
+    test_dynamic_numerical_covariates={"x": [scaled[100:]]},
+  ).fit()
+
+  np.testing.assert_allclose(outputs[0], targets[100:], atol=1e-4)
+
+
+@pytest.mark.parametrize("value", [0.0, 1e-9, 0.1, 1e9])
+def test_constant_covariate_is_not_scaled_up(value):
+  model = xreg_lib.BatchedInContextXRegLinear(
+    targets=[np.arange(100.0)],
+    train_lens=[100],
+    test_lens=[10],
+    train_dynamic_numerical_covariates={"x": [[value] * 100]},
+    test_dynamic_numerical_covariates={"x": [[value] * 10]},
+  )
+
+  _, x_train, x_test = model.create_covariate_matrix(use_intercept=False)
+
+  np.testing.assert_allclose(x_train, 0.0, atol=1e-6)
+  np.testing.assert_allclose(x_test, 0.0, atol=1e-6)
