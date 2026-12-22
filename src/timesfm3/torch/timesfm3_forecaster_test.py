@@ -561,5 +561,62 @@ class TimesFM3ForecasterCovariatePlaceholderTest(unittest.TestCase):
         )
 
 
+class _EchoFakeModel(_RecordingFakeModel):
+  """Fake model that forecasts the last `horizon` target values."""
+
+  def decode(self, target, horizon=8, **kwargs):
+    super().decode(target, horizon=horizon, **kwargs)
+    return target[..., -horizon:, None].expand(-1, -1, -1, self.quantiles)
+
+
+class TimesFM3ForecasterZnormTest(unittest.TestCase):
+  """use_znorm must keep a small signal that sits on a large level."""
+
+  def _forecaster(self):
+    with mock.patch.object(
+      timesfm3_forecaster.TimesFM3Forecaster, "_init_model", autospec=True
+    ):
+      forecaster = timesfm3_forecaster.TimesFM3Forecaster(
+        checkpoint_path="/fake/path",
+        input_patch_length=8,
+        output_patch_length=8,
+        median_quantile_index=1,
+      )
+    forecaster.model = _EchoFakeModel()
+    forecaster.device = torch.device("cpu")
+    return forecaster
+
+  def test_znorm_preserves_signal_on_large_level(self):
+    signal = np.sin(np.arange(40) / 3.0)
+    for level in (0.0, 1e6, 1e8):
+      with self.subTest(level=level):
+        forecaster = self._forecaster()
+        output = forecaster.predict(
+          level + signal[:32],
+          horizon=8,
+          past_only_covariates=level + signal[:32],
+          past_future_covariates=level + signal,
+          return_quantiles=True,
+          use_znorm=True,
+        )
+
+        call = forecaster.model.calls[-1]
+        for name, values in (
+          ("target", signal[:32]),
+          ("past_only_covariates", signal[:32]),
+          ("past_future_covariates", signal),
+        ):
+          self.assertEqual(call[name].dtype, torch.float32)
+          np.testing.assert_allclose(
+            call[name][0, 0].numpy(),
+            (values - values.mean()) / values.std(),
+            atol=1e-5,
+          )
+        np.testing.assert_allclose(output.forecast - level, signal[24:32], atol=1e-5)
+        np.testing.assert_allclose(
+          output.quantiles - level, np.stack([signal[24:32]] * 3, axis=-1), atol=1e-5
+        )
+
+
 if __name__ == "__main__":
   unittest.main()
