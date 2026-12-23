@@ -139,6 +139,8 @@ class TimesFM3Evaluator(TimesFM3Forecaster):
     total_variates = num_targets_in + num_pf + num_po
 
     if total_variates > _MAX_VARIATES_PER_FORWARD:
+      if num_targets_in == 0:
+        raise ValueError("contexts[0] must have at least one variate.")
       # Slicing to the first series' target count can hide a mismatch from
       # the parent forecaster and silently drop targets from later series.
       for idx, ctx in enumerate(contexts_2d):
