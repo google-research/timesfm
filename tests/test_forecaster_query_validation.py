@@ -73,6 +73,14 @@ def test_invalid_horizon(forecaster, horizon):
   assert not forecaster.model.calls
 
 
+@pytest.mark.parametrize("with_covariates", [False, True])
+def test_numpy_horizon_does_not_limit_context_length(forecaster, with_covariates):
+  context = np.arange(256)
+  covariates = np.arange(260) if with_covariates else None
+  out = forecaster.predict(context, np.uint8(4), past_future_covariates=covariates)
+  assert out.forecast.shape == (4,)
+
+
 @pytest.mark.parametrize(
   "context",
   [
