@@ -81,6 +81,13 @@ def test_numpy_horizon_does_not_limit_context_length(forecaster, with_covariates
   assert out.forecast.shape == (4,)
 
 
+def test_numpy_horizon_can_pad_past_dtype_limit(forecaster):
+  # The next multiple of the output patch length is 128, outside int8.
+  out = forecaster.predict(np.arange(8), np.int8(127), padding_mode="edge")
+  assert forecaster.model.calls[0]["horizon"] == 128
+  assert out.forecast.shape == (127,)
+
+
 @pytest.mark.parametrize(
   "context",
   [
