@@ -493,6 +493,8 @@ class TimesFM3Forecaster:
     """Runs inference on a batch of time series with optional covariates."""
     if isinstance(horizon, bool) or not isinstance(horizon, Integral) or horizon <= 0:
       raise ValueError("horizon must be a positive integer.")
+    # Keep context and padding arithmetic out of narrow NumPy integer dtypes.
+    horizon = int(horizon)
     for name, values in (
       ("ts_ids", ts_ids),
       ("past_only_covariates", past_only_covariates),
