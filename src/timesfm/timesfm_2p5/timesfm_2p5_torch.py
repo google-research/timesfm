@@ -322,19 +322,6 @@ class TimesFM_2p5_200M_torch(
     method provided by `PyTorchModelHubMixin`.
     """
     # Determine the path to the model weights.
-    try:
-      hf_hub_download(
-          repo_id=model_id,
-          filename=cls.CONFIG_FILENAME,
-          revision=revision,
-          cache_dir=cache_dir,
-          force_download=force_download,
-          local_files_only=local_files_only,
-          token=token,
-      )
-    except Exception:
-      pass
-    
     model_file_path = ""
     if os.path.isdir(model_id):
       logging.info("Loading checkpoint from local directory: %s", model_id)
@@ -345,6 +332,18 @@ class TimesFM_2p5_200M_torch(
         )
     else:
       logging.info("Downloading checkpoint from Hugging Face repo %s", model_id)
+      try:
+        hf_hub_download(
+          repo_id=model_id,
+          filename=cls.CONFIG_FILENAME,
+          revision=revision,
+          cache_dir=cache_dir,
+          force_download=force_download,
+          local_files_only=local_files_only,
+          token=token,
+        )
+      except Exception:
+        pass
       model_file_path = hf_hub_download(
         repo_id=model_id,
         filename=cls.WEIGHTS_FILENAME,
