@@ -246,8 +246,6 @@ class TimesFM_2p5:
         "For XReg, `return_backcast` must be set to True in the forecast config. Please recompile the model."
       )
 
-    from ..utils import xreg_lib
-
     # Verify and bookkeep covariates.
     if not (
       dynamic_numerical_covariates
@@ -260,6 +258,17 @@ class TimesFM_2p5:
         " dynamic_categorical_covariates, static_numerical_covariates,"
         " static_categorical_covariates must be set."
       )
+
+    # Check every dynamic feature before indexing it or truncating it with zip.
+    for covariates in (dynamic_numerical_covariates, dynamic_categorical_covariates):
+      for name, values in (covariates or {}).items():
+        if len(values) != len(inputs):
+          raise ValueError(
+            f"Dynamic covariate {name!r} has {len(values)} series,"
+            f" expected {len(inputs)}."
+          )
+
+    from ..utils import xreg_lib
 
     # Track the lengths of (1) each input, (2) the part that can be used in the
     # linear model, and (3) the horizon.

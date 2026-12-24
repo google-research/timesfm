@@ -12,15 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for input handling in ``TimesFM_2p5.forecast``.
+"""Tests for input handling in TimesFM 2.5 forecasting.
 
 ``forecast`` pads the batch when the number of inputs is not a multiple of
 the global batch size.  That padding must not be visible to the caller: a
 caller that reuses its input list across calls would otherwise accumulate
 padding entries and silently receive forecasts for them.
 
-These tests drive the base class through a stub decode function so they
-run without model weights.
+These tests exercise the base class without model weights.
 """
 
 import numpy as np
@@ -89,3 +88,29 @@ class TestForecastDoesNotMutateInputs:
     model = _StubTimesFM(global_batch_size=4, horizon=8)
     point, _ = model.forecast(horizon=8, inputs=tuple(_series() for _ in range(3)))
     assert point.shape == (3, 8)
+
+
+class TestDynamicCovariateBatchSize:
+
+  def test_missing_numerical_series(self):
+    model = timesfm_2p5_base.TimesFM_2p5()
+    model.forecast_config = configs.ForecastConfig(
+        max_context=64, max_horizon=8, return_backcast=True
+    )
+    with np.testing.assert_raises_regex(ValueError, "'price' has 1 series, expected 2"):
+      model.forecast_with_covariates(
+          inputs=[_series(), _series()],
+          dynamic_numerical_covariates={"price": [_series(48)]},
+      )
+
+  def test_extra_categorical_series_with_valid_numerical_batch(self):
+    model = timesfm_2p5_base.TimesFM_2p5()
+    model.forecast_config = configs.ForecastConfig(
+        max_context=64, max_horizon=8, return_backcast=True
+    )
+    with np.testing.assert_raises_regex(ValueError, "'day' has 2 series, expected 1"):
+      model.forecast_with_covariates(
+          inputs=[_series()],
+          dynamic_numerical_covariates={"price": [_series(48)]},
+          dynamic_categorical_covariates={"day": [[1] * 48, [2] * 48]},
+      )
