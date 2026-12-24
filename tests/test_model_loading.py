@@ -20,6 +20,7 @@ import types
 
 import pytest
 
+from timesfm.timesfm_2p5 import timesfm_2p5_torch
 from timesfm.timesfm_2p5.timesfm_2p5_torch import TimesFM_2p5_200M_torch
 
 
@@ -60,6 +61,31 @@ class TestModelLoading:
       forecasts = tfm3.model.forecast_naive(horizon=10, inputs=inputs)
       assert len(forecasts) == 1
       assert forecasts[0].shape == (10, 10)
+
+  def test_torch_from_pretrained_local_dir_skips_hub(self, monkeypatch, tmp_path):
+    """A local directory shaped like a repo id must not be looked up on the Hub."""
+    local_dir = tmp_path / "models" / "timesfm"
+    local_dir.mkdir(parents=True)
+    (local_dir / "model.safetensors").touch()
+    monkeypatch.chdir(tmp_path)
+
+    hub_calls = []
+    monkeypatch.setattr(
+      timesfm_2p5_torch,
+      "hf_hub_download",
+      lambda **kwargs: hub_calls.append(kwargs["filename"]),
+    )
+    loaded = []
+    monkeypatch.setattr(
+      TimesFM_2p5_200M_torch,
+      "load_checkpoint",
+      lambda self, path, **kwargs: loaded.append(path),
+    )
+
+    TimesFM_2p5_200M_torch.from_pretrained("models/timesfm", torch_compile=False)
+
+    assert loaded == [os.path.join("models/timesfm", "model.safetensors")]
+    assert hub_calls == []
 
   def test_torch_compile_wraps_forward(self):
     """Verifies that torch_compile=True compiles model.forward, not a no-op."""
