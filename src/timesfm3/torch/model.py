@@ -216,6 +216,12 @@ class TimesFM3Torch(
       (resblock_input, resblock_output, patch_mask, (running_mean, running_std),
       running_n)
     """
+    # Exclude hidden targets from RevIN statistics as well as model inputs.
+    if patch_cpm_mask is not None:
+      cpm_bvnp = patch_cpm_mask[:, None, :, None]  # (b, 1, n, 1)
+      cpm_target_only = cpm_bvnp & patch_is_target.unsqueeze(-1)
+      masks = masks | cpm_target_only
+
     running_n, running_mean, running_std = util.get_running_stats(values, masks)
     if freeze_after is not None:
       _, _, n, _ = values.shape
@@ -226,12 +232,6 @@ class TimesFM3Torch(
         running_std[:, :, freeze_after + 1 :] = running_std[
           :, :, freeze_after : freeze_after + 1
         ]
-
-    # Apply CPM mask: mask target variates at CPM positions.
-    if patch_cpm_mask is not None:
-      cpm_bvnp = patch_cpm_mask[:, None, :, None]  # (b, 1, n, 1)
-      cpm_target_only = cpm_bvnp & patch_is_target.unsqueeze(-1)
-      masks = masks | cpm_target_only
 
     values_bvnp = util.revin(values, running_mean, running_std, reverse=False)
     values_bvnp = torch.where(masks, 0.0, values_bvnp)
