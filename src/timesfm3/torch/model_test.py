@@ -80,6 +80,27 @@ class TimesFM3TorchTest(unittest.TestCase):
     # Shape: (b, v, n, output_patch_len, num_quantiles) = (2, 3, 4, 16, 3)
     self.assertEqual(out["logits"].shape, (b, v, n, 16, 3))
 
+  def test_cpm_mask_excludes_only_targets_from_running_stats(self):
+    values = torch.arange(48, dtype=torch.float32).reshape(1, 2, 3, 8)
+    inputs = {
+      "values": values,
+      "masks": torch.zeros_like(values, dtype=torch.bool),
+      "patch_is_target": torch.tensor([[[True] * 3, [False] * 3]]),
+    }
+    cpm = torch.tensor([[False, True, False]])
+    with torch.no_grad():
+      out = self.model(inputs, patch_cpm_mask=cpm)
+      changed = values.clone()
+      changed[0, 0, 1] += 1000
+      other = self.model({**inputs, "values": changed}, patch_cpm_mask=cpm)
+
+    # Only the target skips the middle patch. The covariate stays visible.
+    mean, _ = out["revin_stats"]
+    torch.testing.assert_close(mean[0, 0], torch.tensor([3.5, 3.5, 11.5]))
+    torch.testing.assert_close(mean[0, 1], torch.tensor([27.5, 31.5, 35.5]))
+    torch.testing.assert_close(out["revin_stats"], other["revin_stats"])
+    torch.testing.assert_close(out["logits"], other["logits"])
+
   def test_decode_univariate(self):
     b, v, context_len = 2, 1, 32
     target = torch.randn(b, v, context_len)
