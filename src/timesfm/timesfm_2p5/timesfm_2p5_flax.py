@@ -447,7 +447,7 @@ def _after_model_decode(
 class TimesFM_2p5_200M_flax(timesfm_2p5_base.TimesFM_2p5):
   """Flax implementation of TimesFM 2.5 with 200M parameters."""
 
-  model: nnx.Module = TimesFM_2p5_200M_flax_module()
+  model: nnx.Module
 
   def __init__(self, **kwargs):
     self.model = TimesFM_2p5_200M_flax_module()
