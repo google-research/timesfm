@@ -181,6 +181,29 @@ class TimesFM3BigQueryForecasterTest(unittest.TestCase):
     params = list(inspect.signature(TimesFM3Forecaster.predict).parameters)
     self.assertEqual(params[: len(expected_prefix)], expected_prefix)
 
+  def test_inline_budget_skips_impossible_payloads_and_accepts_exact_fit(self):
+    kwargs = dict(
+      contexts=[np.arange(6.0).reshape(1, 6)],
+      past_covs=[None],
+      future_covs=[np.ones((1, 8))],
+      horizon=2,
+      target_cols=["target"],
+      past_cols=[],
+      future_cols=["feature"],
+    )
+    build = bq_mod._build_inline_source_sql
+    sql = build(max_bytes=4096, **kwargs)
+    size = len(sql.encode("utf-8"))
+    self.assertEqual(build(max_bytes=size, **kwargs), sql)
+    self.assertIsNone(build(max_bytes=size - 1, **kwargs))
+
+    kwargs["contexts"] = [np.ones((1, 4096))]
+    kwargs["future_covs"] = [np.ones((1, 4098))]
+    with mock.patch.object(bq_mod, "_format_sql_float") as render:
+      render.return_value = "1.0"
+      self.assertIsNone(build(max_bytes=4096, **kwargs))
+      render.assert_not_called()
+
   def test_univariate_predict_inline_sql(self):
     rows = _univariate_rows(
       0, [10.0, 11.0, 12.0], [8.0, 9.0, 10.0], [13.0, 14.0, 15.0]
