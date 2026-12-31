@@ -114,14 +114,17 @@ class TimesFM_2p5_200M_torch_module(nn.Module):
       output_quantile_spread,
     ), new_decode_caches
 
-  def decode(self, horizon: int, inputs, masks):
+  def decode(self, horizon: int, inputs, masks, *, cache_horizon: int = 0):
     """Decodes the time series."""
 
     with torch.no_grad():
       batch_size, context = inputs.shape[0], inputs.shape[1]
       num_decode_steps = (horizon - 1) // self.o
       num_input_patches = context // self.p
-      decode_cache_size = num_input_patches + num_decode_steps * self.m
+      # Keep attention shapes stable across requests to avoid recompilation
+      # and changes to floating-point reductions in the shared prefix.
+      cache_steps = (max(horizon, cache_horizon) - 1) // self.o
+      decode_cache_size = num_input_patches + cache_steps * self.m
 
       # Prefill
       patched_inputs = torch.reshape(inputs, (batch_size, -1, self.p))
@@ -459,8 +462,11 @@ class TimesFM_2p5_200M_torch(
       else:
         mu, sigma = None, None
 
+      # Decode only the patches needed for this call. The compiled maximum
+      # may be much larger than the requested horizon.
+      decode_horizon = int(horizon) if horizon > 0 else forecast_config.max_horizon
       pf_outputs, quantile_spreads, ar_outputs = self.model.decode(
-        forecast_config.max_horizon, inputs, masks
+        decode_horizon, inputs, masks, cache_horizon=fc.max_horizon
       )
       to_cat = [pf_outputs[:, -1, ...]]
       if ar_outputs is not None:
@@ -472,7 +478,9 @@ class TimesFM_2p5_200M_torch(
 
       if fc.force_flip_invariance:
         flipped_pf_outputs, flipped_quantile_spreads, flipped_ar_outputs = (
-          self.model.decode(forecast_config.max_horizon, -inputs, masks)
+          self.model.decode(
+            decode_horizon, -inputs, masks, cache_horizon=fc.max_horizon
+          )
         )
         flipped_quantile_spreads = flip_quantile_fn(flipped_quantile_spreads)
         flipped_pf_outputs = flip_quantile_fn(flipped_pf_outputs)
@@ -487,14 +495,14 @@ class TimesFM_2p5_200M_torch(
         pf_outputs = (pf_outputs - flipped_pf_outputs) / 2
         full_forecast = (full_forecast - flipped_full_forecast) / 2
 
+      full_forecast = full_forecast[:, :horizon, :]
       if fc.use_continuous_quantile_head:
         for quantile_index in [1, 2, 3, 4, 6, 7, 8, 9]:
           full_forecast[:, :, quantile_index] = (
-            quantile_spreads[:, : fc.max_horizon, quantile_index]
-            - quantile_spreads[:, : fc.max_horizon, 5]
-            + full_forecast[:, : fc.max_horizon, 5]
+            quantile_spreads[:, : full_forecast.shape[1], quantile_index]
+            - quantile_spreads[:, : full_forecast.shape[1], 5]
+            + full_forecast[:, :, 5]
           )
-      full_forecast = full_forecast[:, :horizon, :]
 
       if fc.return_backcast:
         full_backcast = pf_outputs[:, :-1, : self.model.p, :].reshape(

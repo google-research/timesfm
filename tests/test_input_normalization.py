@@ -14,7 +14,7 @@ def test_large_input_normalization(monkeypatch, magnitude, device):
   if device == "cuda" and not torch.cuda.is_available():
     pytest.skip("CUDA is not available")
   # Exercise the compiled-decode wrapper without downloading model weights.
-  def decode(horizon, inputs, masks):
+  def decode(horizon, inputs, masks, *, cache_horizon):
     torch.testing.assert_close(
         inputs.mean(dim=-1), torch.zeros(1, device=device), atol=1e-6, rtol=0,
     )
