@@ -125,6 +125,15 @@ class TimesFM3ForecasterTest(unittest.TestCase):
     self.assertEqual(out.forecast.shape, (2, 4))
     self.assertEqual(out.quantiles.shape, (2, 4, 3))
 
+  def test_query_mask_storage_is_bounded_by_context_window(self):
+    query = timesfm3_forecaster._Query(
+      horizon=4, targets=np.arange(65536, dtype=np.float32)
+    )
+    _, _, mask, _, _ = query.format(context_len=32)
+    np.testing.assert_array_equal(mask, np.zeros(32, dtype=bool))
+    # A slice of a full history mask would retain the discarded prefix.
+    self.assertTrue(mask.flags.owndata)
+
   def test_query_format_padding_and_truncation(self):
     # Test padding when context_length < context_len
     q_short = timesfm3_forecaster._Query(
