@@ -254,6 +254,16 @@ def _build_inline_source_sql(
     return None
 
   has_future = bool(future_cols)
+  # Even "(0, 0, 0)" needs two parentheses, one byte per field and
+  # two bytes per separator. Avoid rendering a doomed inline prefix
+  # before staging large batches as Parquet.
+  rows = sum(ctx.shape[1] for ctx in contexts)
+  if has_future:
+    rows += len(contexts) * horizon
+  min_row_bytes = 6 + 3 * len(value_cols)
+  if running_bytes + rows * min_row_bytes + 2 * max(rows - 1, 0) > max_bytes:
+    return None
+
   tuples: list[str] = []
   for sid, ctx in enumerate(contexts):
     hist_len = ctx.shape[1]
