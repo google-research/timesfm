@@ -14,6 +14,7 @@
 
 """Tests for PyTorch TimesFM3Forecaster."""
 
+import dataclasses
 import tempfile
 import unittest
 from unittest import mock
@@ -84,6 +85,48 @@ class TimesFM3ForecasterTest(unittest.TestCase):
     arr_neg = np.array([-1.0, 1.0, 2.0])
     self.assertTrue(timesfm3_forecaster._is_nonnegative(arr_pos))
     self.assertFalse(timesfm3_forecaster._is_nonnegative(arr_neg))
+
+  @mock.patch.object(
+    timesfm3_forecaster.TimesFM3Forecaster, "_init_model", autospec=True
+  )
+  def test_point_only_keeps_one_channel_across_odd_batches(self, _):
+    # A noncentral index tests the mirrored channel of the negated query.
+    cfg = dataclasses.replace(
+      self.config, per_core_batch_size=3, median_quantile_index=0
+    )
+    forecaster = timesfm3_forecaster.TimesFM3Forecaster(cfg)
+    forecaster.device = torch.device("cpu")
+
+    def decode(target, horizon, **kwargs):
+      del kwargs
+      last = target[:, :, -1, None, None]
+      channels = torch.tensor([3.0, 1.0, 7.0])
+      return (last + channels).expand(-1, -1, horizon, -1).contiguous()
+
+    forecaster.model = FakeModel()
+    forecaster.model.decode = decode
+    contexts = [np.arange(i, i + 8, dtype=np.float32) for i in range(4)]
+    for sort in (True, False):
+      for symmetric in (True, False):
+        with self.subTest(sort=sort, symmetric=symmetric):
+          options = {
+            "contexts": contexts,
+            "horizon": 5,
+            "sort_quantiles": sort,
+            "use_symmetric_averaging": symmetric,
+          }
+          full = list(forecaster.predict_batch(**options, return_quantiles=True))
+          points = list(forecaster.predict_batch(**options))
+          self.assertEqual(len(points), len(contexts))
+          for point, expected in zip(points, full, strict=True):
+            self.assertIsNone(point.quantiles)
+            np.testing.assert_array_equal(point.forecast, expected.forecast)
+            backing = point.forecast
+            while isinstance(backing.base, np.ndarray):
+              backing = backing.base
+            self.assertLessEqual(
+              backing.nbytes, len(contexts) * point.forecast.nbytes
+            )
 
   @mock.patch.object(
     timesfm3_forecaster.TimesFM3Forecaster, "_init_model", autospec=True
