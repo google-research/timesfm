@@ -772,14 +772,24 @@ class TimesFM3Forecaster:
         )
       # Covariates can make decode return the exact horizon while a batch
       # without them returns the patch-rounded horizon. Trim before stacking.
-      ys.append(out_logits[:, :num_targets_in, :horizon, :].cpu().numpy())
+      batch = out_logits[:, :num_targets_in, :horizon, :].cpu().numpy()
+      if sort_quantiles:
+        batch = np.sort(batch, axis=-1)
+      if not return_quantiles:
+        # A view would retain every channel until the final concatenation.
+        median = self.config.median_quantile_index
+        points = batch[..., median, None].copy()
+        if use_symmetric_averaging:
+          # Negated queries use the mirrored quantile. A pair can straddle
+          # two batches, so use the parity of the global query position.
+          negative = slice(1 - (i * batch_size) % 2, None, 2)
+          points[negative, ..., 0] = batch[negative, ..., -1 - median]
+        batch = points
+      ys.append(batch)
 
     try_gc(self.device)
     all_raw_outputs = np.concatenate(ys, axis=0)
-    all_raw_outputs = all_raw_outputs[:, :num_targets_in, :, :]
-
-    if sort_quantiles:
-      all_raw_outputs = np.sort(all_raw_outputs, axis=-1)
+    point_index = self.config.median_quantile_index if return_quantiles else 0
 
     if use_symmetric_averaging:
       ys_pos = all_raw_outputs[0::2]
@@ -814,12 +824,12 @@ class TimesFM3Forecaster:
         raw = raw[0]
         yield ForecastOutput(
           ts_id=original_ts_ids[i],
-          forecast=raw[:horizon, self.config.median_quantile_index],
+          forecast=raw[:horizon, point_index],
           quantiles=raw[:horizon, :] if return_quantiles else None,
         )
       else:
         yield ForecastOutput(
           ts_id=original_ts_ids[i],
-          forecast=raw[:, :horizon, self.config.median_quantile_index],
+          forecast=raw[:, :horizon, point_index],
           quantiles=raw[:, :horizon, :] if return_quantiles else None,
         )
