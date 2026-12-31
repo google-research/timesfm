@@ -277,6 +277,28 @@ class _Query:
     )
 
 
+def _batch_covariates(
+  rows: list[np.ndarray | None], device: torch.device
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+  """Stack aligned covariates and mark queries without observations."""
+  ref = next((row for row in rows if row is not None), None)
+  if ref is None:
+    return None, None
+
+  # Match the covariate channels and width, which can differ from the target.
+  # A broadcast zero avoids a temporary full array per missing query.
+  missing_rows = [row is None for row in rows]
+  if any(missing_rows):
+    zero = np.broadcast_to(np.zeros((), dtype=ref.dtype), ref.shape)
+    rows = [zero if row is None else row for row in rows]
+  values = np.stack(rows)
+  batch = torch.from_numpy(values).to(device, dtype=torch.float32)
+  # Decode only reads the mask. Expand after transfer so each query needs
+  # one boolean regardless of channel count, history length or horizon.
+  missing = torch.tensor(missing_rows, dtype=torch.bool, device=device)
+  return batch, missing[:, None, None].expand_as(batch)
+
+
 def _make_torch_model(
   config: _ModelConfig,
 ) -> torch_model_lib.TimesFM3Torch:
@@ -721,44 +743,8 @@ class TimesFM3Forecaster:
         self.device, dtype=torch.bool
       )
 
-      po_torch = None
-      po_mask_torch = None
-      if any(po is not None for po in batched_po):
-        # A query without covariates in a batch where others have them gets
-        # a zero placeholder shaped like the real covariate arrays (channel
-        # count and width), not like the target: the covariate channel count
-        # need not equal the number of target variates, and np.stack needs
-        # every entry to have the same shape.
-        po_ref = next(po for po in batched_po if po is not None)
-        po_arrs = [po if po is not None else np.zeros_like(po_ref) for po in batched_po]
-        po_torch = torch.from_numpy(np.stack(po_arrs, axis=0)).to(
-          self.device, dtype=torch.float32
-        )
-        # Mask the placeholder rows so decode ignores them instead of
-        # reading them as an observed all-zero covariate.
-        po_mask = [np.full(po_ref.shape, po is None) for po in batched_po]
-        po_mask_torch = torch.from_numpy(np.stack(po_mask, axis=0)).to(
-          self.device, dtype=torch.bool
-        )
-
-      pf_torch = None
-      pf_mask_torch = None
-      if any(pf is not None for pf in batched_pf):
-        # Same for past-future covariates. decode infers the horizon from
-        # the covariate width (pf.shape[-1] - context) and slices the future
-        # part, so the placeholder must match the real arrays' width as well
-        # as their channel count. Real arrays in one batch already share both:
-        # their context is the batch context and their future part is the
-        # requested horizon.
-        pf_ref = next(pf for pf in batched_pf if pf is not None)
-        pf_arrs = [pf if pf is not None else np.zeros_like(pf_ref) for pf in batched_pf]
-        pf_torch = torch.from_numpy(np.stack(pf_arrs, axis=0)).to(
-          self.device, dtype=torch.float32
-        )
-        pf_mask = [np.full(pf_ref.shape, pf is None) for pf in batched_pf]
-        pf_mask_torch = torch.from_numpy(np.stack(pf_mask, axis=0)).to(
-          self.device, dtype=torch.bool
-        )
+      po_torch, po_mask_torch = _batch_covariates(batched_po, self.device)
+      pf_torch, pf_mask_torch = _batch_covariates(batched_pf, self.device)
 
       with torch.inference_mode():
         out_logits = self.model.decode(

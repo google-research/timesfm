@@ -452,6 +452,31 @@ class TimesFM3ForecasterCovariateWindowTest(unittest.TestCase):
       call["past_only_covariates"][1].numpy(), np.zeros((2, 16), np.float32)
     )
 
+  def test_placeholder_masks_share_one_flag_per_query(self):
+    forecaster = self._forecaster()
+    ctx = np.arange(16, dtype=np.float32)
+    po = np.zeros((2, 16), dtype=np.float32)
+    pf = np.zeros((3, 21), dtype=np.float32)
+    with mock.patch.object(
+      forecaster.model, "decode", wraps=forecaster.model.decode
+    ) as decode:
+      list(
+        forecaster.predict_batch(
+          contexts=[ctx, ctx],
+          horizon=5,
+          past_only_covariates=[None, po],
+          past_future_covariates=[pf, None],
+        )
+      )
+    kwargs = decode.call_args.kwargs
+    for prefix, missing in (("past_only", 0), ("past_future", 1)):
+      with self.subTest(prefix=prefix):
+        mask = kwargs[prefix + "_mask"]
+        self.assertEqual(mask.shape, kwargs[prefix + "_covariates"].shape)
+        self.assertTrue(mask[missing].all())
+        self.assertFalse(mask[1 - missing].any())
+        self.assertEqual(mask.untyped_storage().nbytes(), mask.shape[0])
+
   def test_mixed_none_covariates_multivariate_target(self):
     # Three target variates with a 2-channel past-future covariate on one
     # query and none on the other.
