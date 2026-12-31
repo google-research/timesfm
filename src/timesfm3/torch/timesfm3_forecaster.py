@@ -684,16 +684,26 @@ class TimesFM3Forecaster:
         yield ForecastOutput(ts_id=original_ts_ids[i], forecast=None)
       return
 
-    # Yield batches of size per_core_batch_size
+    # decode infers the horizon from future covariates, even for a fully
+    # masked placeholder. Otherwise it uses global_horizon. Keep the two
+    # cases separate when that changes the number of patches stitched.
+    # The first stitched forecast spans two input patches, then each
+    # additional forecast advances by one patch.
+    patch = self.config.input_patch_length
+    split_future = (
+      self.config.use_stitching
+      and padding_mode == "none"
+      and max(2, math.ceil(horizon / patch)) * patch < global_horizon
+    )
     batch_size = self.config.per_core_batch_size
-    ys = []
-    num_queries = len(queries)
-    num_batches = math.ceil(num_queries / batch_size)
+    batches: dict[tuple[int, bool], list[int]] = {}
+    for i, query in enumerate(queries):
+      key = (i // batch_size, split_future and query.past_future_covariates is not None)
+      batches.setdefault(key, []).append(i)
 
-    for i in range(num_batches):
-      query_batch = queries[i * batch_size : (i + 1) * batch_size]
-      if not query_batch:
-        continue
+    ys: list[np.ndarray | None] = [None] * len(queries)
+    for indices in batches.values():
+      query_batch = [queries[i] for i in indices]
 
       # Dynamic per-batch context length rounded up to patch length boundary
       max_ctx_in_batch = max(q.context_length for q in query_batch)
@@ -772,10 +782,12 @@ class TimesFM3Forecaster:
         )
       # Covariates can make decode return the exact horizon while a batch
       # without them returns the patch-rounded horizon. Trim before stacking.
-      ys.append(out_logits[:, :num_targets_in, :horizon, :].cpu().numpy())
+      batch_output = out_logits[:, :num_targets_in, :horizon, :].cpu().numpy()
+      for i, output in zip(indices, batch_output):
+        ys[i] = output
 
     try_gc(self.device)
-    all_raw_outputs = np.concatenate(ys, axis=0)
+    all_raw_outputs = np.stack(ys, axis=0)
     all_raw_outputs = all_raw_outputs[:, :num_targets_in, :, :]
 
     if sort_quantiles:

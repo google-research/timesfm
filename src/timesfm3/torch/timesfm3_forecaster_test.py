@@ -537,6 +537,37 @@ class TimesFM3ForecasterCovariatePlaceholderTest(unittest.TestCase):
     forecaster.config.per_core_batch_size = 2
     return forecaster
 
+  def test_mixed_future_covariates_preserve_stitched_forecasts(self):
+    forecaster = self._forecaster()
+    forecaster.config.per_core_batch_size = 3
+    # With 8-step inputs and 16-step outputs, a 24-step horizon uses two
+    # overlapping forecasts with future covariates, but three without them.
+    horizon = 24
+    rng = np.random.default_rng(3)
+    contexts = [rng.normal(size=64).astype(np.float32) for _ in range(3)]
+    future = [None, rng.normal(size=64 + horizon).astype(np.float32), None]
+    # Symmetric averaging also exercises a pair split across odd batches.
+    for symmetric, quantiles in ((False, True), (True, False)):
+      with self.subTest(symmetric=symmetric):
+        options = dict(
+          horizon=horizon,
+          return_quantiles=quantiles,
+          use_symmetric_averaging=symmetric,
+        )
+        mixed = list(
+          forecaster.predict_batch(contexts, past_future_covariates=future, **options)
+        )
+        self.assertEqual(len(mixed), len(contexts))
+        for context, pf, output in zip(contexts, future, mixed):
+          alone = forecaster.predict(context, past_future_covariates=pf, **options)
+          np.testing.assert_allclose(
+            output.forecast, alone.forecast, rtol=1e-4, atol=1e-4
+          )
+          if quantiles:
+            np.testing.assert_allclose(
+              output.quantiles, alone.quantiles, rtol=1e-4, atol=1e-4
+            )
+
   def test_no_covariate_query_unaffected_by_batch_mate(self):
     forecaster = self._forecaster()
     rng = np.random.default_rng(0)
