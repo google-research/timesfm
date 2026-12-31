@@ -212,7 +212,8 @@ class _Query:
   ]:
     """Formats and left-pads/truncates the query to context_len length."""
     targets = np.atleast_2d(self.targets)
-    masks = np.zeros((self.context_length,), dtype=bool)
+    # Allocate only the visible window, even for much longer histories.
+    masks = np.zeros((context_len,), dtype=bool)
     past_only_covariates = (
       np.atleast_2d(self.past_only_covariates)
       if self.past_only_covariates is not None
@@ -226,7 +227,6 @@ class _Query:
 
     if self.context_length > context_len:
       targets = targets[:, -context_len:]
-      masks = masks[-context_len:]
       if past_only_covariates is not None:
         past_only_covariates = past_only_covariates[:, -context_len:]
       if past_future_covariates is not None:
@@ -247,12 +247,7 @@ class _Query:
         mode="constant",
         constant_values=0.0,
       )
-      masks = np.pad(
-        masks,
-        [(pad_len, 0)],
-        mode="constant",
-        constant_values=True,
-      )
+      masks[:pad_len] = True
       if past_only_covariates is not None:
         past_only_covariates = np.pad(
           past_only_covariates,
