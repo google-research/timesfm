@@ -13,9 +13,9 @@
 # limitations under the License.
 """Helper functions for in-context covariates and regression."""
 
-import itertools
 import math
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Literal
 
 try:
   import jax
@@ -34,13 +34,25 @@ XRegMode = Literal["timesfm + xreg", "xreg + timesfm"]
 
 
 def _unnest(nested: Sequence[Sequence[Any]]) -> np.ndarray:
-  return np.array(list(itertools.chain.from_iterable(nested)))
+  if not nested:
+    return np.array([])
+  if len(nested) == 1:
+    return np.asarray(nested[0])
+  return np.concatenate([np.asarray(seq) for seq in nested])
 
 
 def _repeat(elements: Iterable[Any], counts: Iterable[int]) -> np.ndarray:
-  return np.array(
-    list(itertools.chain.from_iterable(map(itertools.repeat, elements, counts)))
+  arr = (
+    np.asarray(elements)
+    if isinstance(elements, (np.ndarray, list, tuple))
+    else np.asarray(list(elements))
   )
+  cnt = (
+    np.asarray(counts, dtype=np.intp)
+    if isinstance(counts, (np.ndarray, list, tuple))
+    else np.asarray(list(counts), dtype=np.intp)
+  )
+  return np.repeat(arr, cnt, axis=0)
 
 
 def _to_padded_jax_array(x: np.ndarray) -> jax.Array:
@@ -397,20 +409,20 @@ class BatchedInContextXRegBase:
         :, np.newaxis
       ]
       ohe_test = _unnest(self.test_dynamic_categorical_covariates[name])[:, np.newaxis]
-      x_train.append(np.array(one_hot_encoder.fit_transform(ohe_train)))
-      x_test.append(np.array(one_hot_encoder.transform(ohe_test)))
+      x_train.append(one_hot_encoder.fit_transform(ohe_train))
+      x_test.append(one_hot_encoder.transform(ohe_test))
 
     for covs in self.static_categorical_covariates.values():
-      ohe = one_hot_encoder.fit_transform(np.array(covs)[:, np.newaxis])
+      ohe = one_hot_encoder.fit_transform(np.asarray(covs)[:, np.newaxis])
       x_train.append(_repeat(ohe, self.train_lens))
       x_test.append(_repeat(ohe, self.test_lens))
 
+    if use_intercept:
+      x_train.insert(0, np.ones((x_train[0].shape[0], 1), dtype=x_train[0].dtype))
+      x_test.insert(0, np.ones((x_test[0].shape[0], 1), dtype=x_test[0].dtype))
+
     x_train = np.concatenate(x_train, axis=1)
     x_test = np.concatenate(x_test, axis=1)
-
-    if use_intercept:
-      x_train = np.pad(x_train, ((0, 0), (1, 0)), constant_values=1.0)
-      x_test = np.pad(x_test, ((0, 0), (1, 0)), constant_values=1.0)
 
     return _unnest(self.targets), x_train, x_test
 
@@ -473,58 +485,79 @@ class BatchedInContextXRegLinear(BatchedInContextXRegBase):
       assert_covariate_shapes=assert_covariate_shapes,
     )
 
-    x_train = x_train_raw.copy()
+    x_train = x_train_raw
     if max_rows_per_col:
       nrows, ncols = x_train.shape
       if ncols > 0 and nrows > (w := ncols * max_rows_per_col):
-        subsample = jax.random.choice(
-          jax.random.PRNGKey(max_rows_per_col_sample_seed),
-          nrows,
-          (w,),
-          replace=False,
+        subsample = np.asarray(
+          jax.random.choice(
+            jax.random.PRNGKey(max_rows_per_col_sample_seed),
+            nrows,
+            (w,),
+            replace=False,
+          )
         )
         x_train = x_train[subsample]
         flat_targets = flat_targets[subsample]
 
     device = jax.devices("cpu")[0] if force_on_cpu else None
-    # Runs jitted version of the solvers which are quicker at the cost of
-    # running jitting during the first time calling. Re-jitting happens whenever
-    # new (padded) shapes are encountered.
     # Ocassionally it helps with the speed and the accuracy if we force single
     # thread execution on cpu for accelerator machines:
     # 1. Avoid moving data to accelarator memory.
     # 2. Avoid precision loss if any.
     with jax.default_device(device):
-      x_train_raw = _to_padded_jax_array(x_train_raw)
-      x_train = _to_padded_jax_array(x_train)
-      flat_targets = _to_padded_jax_array(flat_targets)
-      x_test = _to_padded_jax_array(x_test)
-      beta_hat = (
-        jnp.linalg.pinv(
-          x_train.T @ x_train + ridge * jnp.eye(x_train.shape[1]),
-          hermitian=True,
-        )
-        @ x_train.T
-        @ flat_targets
+      if debug_info:
+        x_train_raw_jax = _to_padded_jax_array(x_train_raw)
+        x_train_jax = _to_padded_jax_array(x_train)
+        flat_targets_jax = _to_padded_jax_array(flat_targets)
+        x_test_jax = _to_padded_jax_array(x_test)
+      else:
+        x_train_jax = jnp.asarray(x_train)
+        flat_targets_jax = jnp.asarray(flat_targets)
+        x_test_jax = jnp.asarray(x_test)
+
+      ncols = x_train_jax.shape[1]
+      if ncols == 0:
+        beta_hat = jnp.zeros((0,), dtype=x_train_jax.dtype)
+        y_hat = jnp.zeros((x_test_jax.shape[0],), dtype=flat_targets_jax.dtype)
+      else:
+        rhs = x_train_jax.T @ flat_targets_jax
+        if ridge > 0.0:
+          gram = x_train_jax.T @ x_train_jax + ridge * jnp.eye(
+            ncols, dtype=x_train_jax.dtype
+          )
+          beta_hat = jnp.linalg.solve(gram, rhs)
+        else:
+          gram = x_train_jax.T @ x_train_jax
+          beta_hat = jnp.linalg.pinv(gram, hermitian=True) @ rhs
+        y_hat = x_test_jax @ beta_hat
+
+      y_hat_np = np.asarray(y_hat)
+      if ridge > 0.0 and ncols > 0 and not np.all(np.isfinite(y_hat_np)):
+        beta_hat = jnp.linalg.pinv(gram, hermitian=True) @ rhs
+        y_hat = x_test_jax @ beta_hat
+        y_hat_np = np.asarray(y_hat)
+
+      y_hat_context_np = (
+        np.asarray(x_train_raw_jax @ beta_hat) if debug_info else None
       )
-      y_hat = x_test @ beta_hat
-      y_hat_context = x_train_raw @ beta_hat if debug_info else None
 
     outputs = []
     outputs_context = []
 
     # Reconstruct the ragged 2-dim batched forecasts from flattened linear fits.
-    train_index, test_index = 0, 0
-    for train_index_delta, test_index_delta in zip(self.train_lens, self.test_lens):
-      outputs.append(np.array(y_hat[test_index : (test_index + test_index_delta)]))
-      if debug_info:
-        outputs_context.append(
-          np.array(y_hat_context[train_index : (train_index + train_index_delta)])
-        )
-      train_index += train_index_delta
+    test_index = 0
+    for test_index_delta in self.test_lens:
+      outputs.append(y_hat_np[test_index : (test_index + test_index_delta)])
       test_index += test_index_delta
 
     if debug_info:
-      return outputs, outputs_context, flat_targets, x_train, x_test
+      train_index = 0
+      for train_index_delta in self.train_lens:
+        outputs_context.append(
+          y_hat_context_np[train_index : (train_index + train_index_delta)]
+        )
+        train_index += train_index_delta
+      return outputs, outputs_context, flat_targets_jax, x_train_jax, x_test_jax
     else:
       return outputs
