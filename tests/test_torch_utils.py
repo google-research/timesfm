@@ -177,6 +177,95 @@ class TestUpdateRunningStats:
     assert new_mu.item() == pytest.approx(7.0)
     assert new_sigma.item() == pytest.approx(0.0)
 
+  @pytest.mark.parametrize("initial_n", [0.0, 4.0])
+  @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), -float("inf"), 1e25])
+  @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+  def test_masked_invalid_values_do_not_poison_stats(
+    self, initial_n, bad_value, dtype
+  ):
+    """Masked NaN, Inf, and large finite values must not leak into stats or gradients."""
+    val = bad_value if dtype == torch.float64 or abs(bad_value) < 1e20 else 1e20
+    x = torch.tensor(
+      [[val, 10.0, 20.0, val, 30.0]],
+      dtype=dtype,
+      requires_grad=True,
+    )
+    mask = torch.tensor([[True, False, False, True, False]])
+    n0 = torch.tensor([initial_n], dtype=dtype)
+    mu0 = torch.tensor([1.5 if initial_n else 0.0], dtype=dtype)
+    sigma0 = torch.tensor([0.5 if initial_n else 0.0], dtype=dtype)
+
+    (new_n, new_mu, new_sigma), (carry_n, carry_mu, carry_sigma) = (
+      update_running_stats(n0, mu0, sigma0, x, mask)
+    )
+    assert torch.equal(new_n, carry_n)
+    assert torch.equal(new_mu, carry_mu)
+    assert torch.equal(new_sigma, carry_sigma)
+
+    valid = np.array([10.0, 20.0, 30.0], dtype=np.float64)
+    total_n = initial_n + len(valid)
+    exp_mu = (initial_n * mu0.item() + valid.sum()) / total_n
+    exp_var = (
+      initial_n * (sigma0.item() ** 2 + (mu0.item() - exp_mu) ** 2)
+      + np.square(valid - exp_mu).sum()
+    ) / total_n
+    exp_sigma = np.sqrt(exp_var)
+
+    assert new_n.item() == pytest.approx(total_n, rel=1e-6)
+    assert torch.isfinite(new_mu).all()
+    assert torch.isfinite(new_sigma).all()
+    assert new_mu.item() == pytest.approx(exp_mu, rel=1e-5, abs=1e-6)
+    assert new_sigma.item() == pytest.approx(exp_sigma, rel=1e-5, abs=1e-6)
+
+    (new_mu + new_sigma).backward()
+    assert torch.isfinite(x.grad[~mask]).all()
+    assert x.grad[~mask].abs().sum().item() > 0.0
+    assert (x.grad[mask] == 0.0).all()
+
+  def test_repeated_single_step_updates_match_float64_reference(self):
+    """Repeated single-element updates must stay accurate without sqrt->pow(2) drift."""
+    torch.manual_seed(0)
+    seq = torch.randn(1, 64, dtype=torch.float32) * 3.0 + 10.0
+    mask = torch.zeros_like(seq, dtype=torch.bool)
+
+    n = torch.zeros(1, dtype=torch.float32)
+    mu = torch.zeros(1, dtype=torch.float32)
+    sigma = torch.zeros(1, dtype=torch.float32)
+    for i in range(seq.shape[1]):
+      (n, mu, sigma), _ = update_running_stats(
+        n, mu, sigma, seq[:, i : i + 1], mask[:, i : i + 1]
+      )
+
+    ref_mu = seq.double().mean(dim=-1).item()
+    ref_sigma = seq.double().std(dim=-1, unbiased=False).item()
+    assert n.item() == pytest.approx(64.0)
+    assert mu.item() == pytest.approx(ref_mu, rel=1e-6)
+    assert sigma.item() == pytest.approx(ref_sigma, rel=1e-6)
+
+  def test_asymmetric_parallel_merge_matches_float64_reference(self):
+    """Merging a large existing sample count with a small patch preserves precision."""
+    rng = np.random.default_rng(42)
+    history = rng.normal(loc=100.0, scale=5.0, size=(2, 10000))
+    patch = rng.normal(loc=105.0, scale=1.0, size=(2, 8))
+    mask = np.zeros((2, 8), dtype=bool)
+    mask[1, :3] = True
+
+    n0 = torch.full((2,), 10000.0, dtype=torch.float32)
+    mu0 = torch.tensor(history.mean(axis=1), dtype=torch.float32)
+    sigma0 = torch.tensor(history.std(axis=1, ddof=0), dtype=torch.float32)
+    x = torch.tensor(patch, dtype=torch.float32)
+    m = torch.tensor(mask)
+
+    (new_n, new_mu, new_sigma), _ = update_running_stats(n0, mu0, sigma0, x, m)
+
+    for b in range(2):
+      combined = np.concatenate([history[b], patch[b][~mask[b]]])
+      assert new_n[b].item() == pytest.approx(len(combined))
+      assert new_mu[b].item() == pytest.approx(combined.mean(), rel=1e-6)
+      assert new_sigma[b].item() == pytest.approx(
+        combined.std(ddof=0), rel=1e-6
+      )
+
 
 # ---------------------------------------------------------------------------
 # revin (Reversible Instance Normalization)
