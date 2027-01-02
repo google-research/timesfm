@@ -39,11 +39,14 @@ class PerDimScale(nn.Module):
     self.num_dims = num_dims
     self.per_dim_scale = nn.Parameter(torch.zeros(num_dims))
 
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
-    """Applies per-dim scaling to the last dimension of x."""
+  def scale_factor(self) -> torch.Tensor:
+    """Computes the 1D per-dimension multiplicative scale vector."""
     return (
-      x
-      * _RECIPROCAL_OF_SOFTPLUS_0
+      _RECIPROCAL_OF_SOFTPLUS_0
       / math.sqrt(self.num_dims)
       * torch.nn.functional.softplus(self.per_dim_scale)
     )
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    """Applies per-dim scaling to the last dimension of x."""
+    return x * self.scale_factor()

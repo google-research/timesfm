@@ -34,7 +34,7 @@ from . import configs, normalization, util
 
 def make_attn_mask(
   query_length: int,
-  num_all_masked_kv: torch.Tensor,
+  num_all_masked_kv: torch.Tensor | None,
   query_index_offset: torch.Tensor | None = None,
   kv_length: int = 0,
   causal: bool = True,
@@ -43,7 +43,8 @@ def make_attn_mask(
 
   Args:
     query_length: Number of query positions.
-    num_all_masked_kv: Shape (b,). Number of leading masked KV positions.
+    num_all_masked_kv: Shape (b,). Number of leading masked KV positions, or
+      None when no leading KV positions are masked.
     query_index_offset: Shape (b,). Offset for query indices (decode mode).
     kv_length: Length of KV sequence. Defaults to query_length.
     causal: Whether to apply causal masking.
@@ -54,15 +55,33 @@ def make_attn_mask(
   if kv_length == 0:
     kv_length = query_length
 
-  device = num_all_masked_kv.device
-  q_index = torch.arange(query_length, device=device).view(1, 1, -1, 1)
-  if query_index_offset is not None:
-    q_index = q_index + query_index_offset.view(-1, 1, 1, 1)
+  if num_all_masked_kv is not None:
+    device = num_all_masked_kv.device
+  elif query_index_offset is not None:
+    device = query_index_offset.device
+  else:
+    device = torch.device("cpu")
+
   kv_index = torch.arange(kv_length, device=device).view(1, 1, 1, -1)
-  mask = kv_index >= num_all_masked_kv.view(-1, 1, 1, 1)
+  if num_all_masked_kv is not None:
+    mask = kv_index >= num_all_masked_kv.view(-1, 1, 1, 1)
+  else:
+    mask = None
+
+  if query_index_offset is not None:
+    max_kv = query_index_offset.view(-1, 1, 1, 1) + query_length
+    valid_kv = kv_index < max_kv
+    mask = valid_kv if mask is None else (mask & valid_kv)
+
   if causal:
-    return (q_index >= kv_index) & mask
-  return mask
+    q_index = torch.arange(query_length, device=device).view(1, 1, -1, 1)
+    if query_index_offset is not None:
+      q_index = q_index + query_index_offset.view(-1, 1, 1, 1)
+    causal_mask = q_index >= kv_index
+    return causal_mask if mask is None else (causal_mask & mask)
+  if mask is None:
+    return torch.ones((1, 1, query_length, kv_length), dtype=torch.bool)
+  return mask.expand(-1, 1, query_length, kv_length)
 
 
 def make_segment_mask(
@@ -101,17 +120,83 @@ class RotaryPositionalEmbedding(nn.Module):
     fraction = 2.0 * torch.arange(half_dim, dtype=torch.float32) / embedding_dims
     timescale = min_timescale * (max_timescale / min_timescale) ** fraction
     self.register_buffer("timescale", timescale, persistent=False)
+    self.register_buffer("inv_timescale", 1.0 / timescale, persistent=False)
+
+  def compute_cos_sin(
+    self,
+    position: torch.Tensor,
+    rank: int,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes float32 (cos, sin) tables for the given positions."""
+    inv_ts = self.inv_timescale.to(position.device)
+    if rank == 4:
+      # (b, n) -> (b, n, 1, 1) for broadcasting with (b, n, h, hd)
+      pos = position.unsqueeze(-1).unsqueeze(-1)
+      ts = inv_ts.view(1, 1, 1, -1)
+    elif rank == 3:
+      pos = position.unsqueeze(-1)
+      ts = inv_ts.view(1, 1, -1)
+    else:
+      raise ValueError("Inputs must be of rank 3 or 4.")
+    sinusoid_inp = pos.float() * ts
+    return torch.cos(sinusoid_inp), torch.sin(sinusoid_inp)
+
+  def apply_cos_sin(
+    self,
+    inputs: torch.Tensor,
+    cos_val: torch.Tensor,
+    sin_val: torch.Tensor,
+  ) -> torch.Tensor:
+    """Applies precomputed (cos, sin) rotation factors to inputs."""
+    orig_dtype = inputs.dtype
+    first_half, second_half = inputs.chunk(2, dim=-1)
+    if orig_dtype != torch.float32:
+      fh = first_half.float()
+      sh = second_half.float()
+      if not torch.is_grad_enabled():
+        out = torch.empty(
+          inputs.shape, dtype=torch.float32, device=inputs.device
+        )
+        half = self.embedding_dims // 2
+        out_first = out[..., :half]
+        out_second = out[..., half:]
+        torch.mul(fh, cos_val, out=out_first)
+        out_first.addcmul_(sh, sin_val, value=-1.0)
+        torch.mul(sh, cos_val, out=out_second)
+        out_second.addcmul_(fh, sin_val)
+        # Compute rotation angles in float32, but keep Q/K in the input dtype
+        # so attention can combine them with the value projection.
+        return out.to(orig_dtype)
+      first_part = fh * cos_val - sh * sin_val
+      second_part = sh * cos_val + fh * sin_val
+      return torch.cat([first_part, second_part], dim=-1).to(orig_dtype)
+    if not torch.is_grad_enabled():
+      out = torch.empty_like(inputs, memory_format=torch.contiguous_format)
+      half = self.embedding_dims // 2
+      out_first = out[..., :half]
+      out_second = out[..., half:]
+      torch.mul(first_half, cos_val, out=out_first)
+      out_first.addcmul_(second_half, sin_val, value=-1.0)
+      torch.mul(second_half, cos_val, out=out_second)
+      out_second.addcmul_(first_half, sin_val)
+      return out
+    first_part = first_half * cos_val - second_half * sin_val
+    second_part = second_half * cos_val + first_half * sin_val
+    return torch.cat([first_part, second_part], dim=-1)
 
   def forward(
     self,
     inputs: torch.Tensor,
     position: torch.Tensor | None = None,
+    *,
+    cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
   ) -> torch.Tensor:
     """Applies rotary positional embeddings.
 
     Args:
       inputs: Shape (b, n, d) or (b, n, h, hd).
-      position: Shape (b, n). If None, uses arange(n).
+      position: Shape (b, n) or (1, n). If None, uses arange(n).
+      cos_sin: Optional precomputed (cos, sin) tuple from compute_cos_sin().
 
     Returns:
       Tensor with same shape as inputs, with RoPE applied.
@@ -121,33 +206,19 @@ class RotaryPositionalEmbedding(nn.Module):
         "The embedding dims of the rotary position embedding "
         "must match the hidden dimension of the inputs."
       )
-    timescale = self.timescale.to(inputs.device)
-
-    if position is None:
-      seq_length = inputs.shape[1]
-      position = torch.arange(
-        seq_length, device=inputs.device, dtype=torch.float32
-      ).unsqueeze(0)
-
-    if inputs.dim() == 4:
-      # (b, n) -> (b, n, 1, 1) for broadcasting with (b, n, h, hd)
-      pos = position.unsqueeze(-1).unsqueeze(-1)
-      ts = timescale.view(1, 1, 1, -1)
-    elif inputs.dim() == 3:
-      pos = position.unsqueeze(-1)
-      ts = timescale.view(1, 1, -1)
-    else:
+    if inputs.dim() not in (3, 4):
       raise ValueError("Inputs must be of rank 3 or 4.")
 
-    sinusoid_inp = pos.float() / ts
-    sin_val = torch.sin(sinusoid_inp)
-    cos_val = torch.cos(sinusoid_inp)
-    first_half, second_half = inputs.chunk(2, dim=-1)
-    first_part = first_half * cos_val - second_half * sin_val
-    second_part = second_half * cos_val + first_half * sin_val
-    # Compute rotation angles in float32, but keep Q/K in the input dtype
-    # so attention can combine them with the value projection.
-    return torch.cat([first_part, second_part], dim=-1).to(inputs.dtype)
+    if cos_sin is None:
+      if position is None:
+        seq_length = inputs.shape[1]
+        position = torch.arange(
+          seq_length, device=inputs.device, dtype=torch.float32
+        ).unsqueeze(0)
+      cos_val, sin_val = self.compute_cos_sin(position, rank=inputs.dim())
+    else:
+      cos_val, sin_val = cos_sin
+    return self.apply_cos_sin(inputs, cos_val, sin_val)
 
 
 class MultiHeadAttention(nn.Module):
@@ -230,6 +301,9 @@ class MultiHeadAttention(nn.Module):
     segment_pos: torch.Tensor | None = None,
     decode_cache: util.DecodeCache | None = None,
     patch_mask: torch.Tensor | None = None,
+    precomputed_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    precomputed_attn_mask: torch.Tensor | None = None,
+    is_fully_unmasked: bool = False,
   ) -> tuple[torch.Tensor, util.DecodeCache | None, torch.Tensor]:
     """Applies multi-head attention.
 
@@ -239,6 +313,12 @@ class MultiHeadAttention(nn.Module):
       segment_pos: Shape (b, n). Optional positions for RoPE.
       decode_cache: Optional KV cache for autoregressive decoding.
       patch_mask: Shape (b, n). True = masked patch.
+      precomputed_cos_sin: Optional precomputed (cos, sin) RoPE factors shared
+        across Q/K and layers.
+      precomputed_attn_mask: Optional precomputed attention mask shared across
+        layers when decode_cache is None.
+      is_fully_unmasked: When True (with decode_cache and segment_ids None),
+        skips explicit mask tensors in SDPA/manual attention.
 
     Returns:
       Tuple of (output, updated_cache, attn_mask).
@@ -249,7 +329,7 @@ class MultiHeadAttention(nn.Module):
     batch_size, n_patches, _ = inputs_q.shape
     device = inputs_q.device
 
-    if patch_mask is None:
+    if patch_mask is None and precomputed_attn_mask is None:
       patch_mask = torch.zeros(batch_size, n_patches, dtype=torch.bool, device=device)
 
     # Project Q, K, V and reshape to (b, n, h, hd)
@@ -263,38 +343,61 @@ class MultiHeadAttention(nn.Module):
       batch_size, n_patches, self.num_heads, self.head_dim
     )
 
-    if decode_cache is None:
-      num_front_masked = torch.sum(torch.cumprod(patch_mask.int(), dim=-1), dim=-1)
-      next_index = torch.zeros_like(num_front_masked, dtype=torch.int32)
-    else:
+    if decode_cache is not None:
       num_front_masked = decode_cache.num_front_masked
       next_index = decode_cache.next_index
+    else:
+      num_front_masked = None
+      next_index = None
 
-    # Apply RoPE
+    # Apply RoPE, computing (cos, sin) at most once for both Q and K.
     if self.rotary_position_embedding is not None:
-      if segment_pos is None:
-        position = torch.arange(n_patches, device=device, dtype=torch.int32).unsqueeze(
-          0
-        ) + next_index.unsqueeze(-1)
-      else:
-        position = segment_pos
-      query = self.rotary_position_embedding(query, position)
-      key = self.rotary_position_embedding(key, position)
+      cos_sin = precomputed_cos_sin
+      if cos_sin is None:
+        if segment_pos is None:
+          pos = torch.arange(n_patches, device=device, dtype=torch.float32).unsqueeze(
+            0
+          )
+          if next_index is not None:
+            pos = pos + next_index.unsqueeze(-1)
+        else:
+          pos = segment_pos
+        cos_sin = self.rotary_position_embedding.compute_cos_sin(pos, rank=4)
+      query = self.rotary_position_embedding(query, cos_sin=cos_sin)
+      key = self.rotary_position_embedding(key, cos_sin=cos_sin)
 
-    # QK normalization
-    if self.query_ln is not None:
-      query = self.query_ln(query)
+    # QK normalization. When both query RMSNorm and PerDimScale are present,
+    # fold the 1D PerDimScale vector (and manual-path sqrt(head_dim) factor)
+    # into the RMSNorm weight so the 4D query tensor is scaled in one pass.
+    if isinstance(self.query_ln, nn.RMSNorm) and self.per_dim_scale is not None:
+      q_scale = self.per_dim_scale.scale_factor()
+      if not self.use_sdpa:
+        q_scale = q_scale * math.sqrt(self.head_dim)
+      q_eps = (
+        torch.finfo(query.dtype).eps
+        if self.query_ln.eps is None
+        else self.query_ln.eps
+      )
+      query = F.rms_norm(
+        query,
+        (self.head_dim,),
+        self.query_ln.weight * q_scale,
+        q_eps,
+      )
+    else:
+      if self.query_ln is not None:
+        query = self.query_ln(query)
+      if self.per_dim_scale is not None:
+        query = self.per_dim_scale(query)
+
     if self.key_ln is not None:
       key = self.key_ln(key)
-
-    # PerDimScale
-    if self.per_dim_scale is not None:
-      query = self.per_dim_scale(query)
 
     # V normalization
     if self.value_ln is not None:
       value = self.value_ln(value)
 
+    use_unmasked_kernel = False
     if decode_cache is not None:
       # Cached decoding: update cache with new K, V
       cache_size = decode_cache.key.shape[1]
@@ -325,17 +428,22 @@ class MultiHeadAttention(nn.Module):
         causal=self.causal_attention,
       )
     else:
-      # Training / full-sequence mode
-      attn_mask = make_attn_mask(
-        query_length=n_patches,
-        num_all_masked_kv=torch.zeros_like(num_front_masked),
-        causal=self.causal_attention,
-      )
-      # Apply patch_mask to K/V positions
-      attn_mask = attn_mask & (~patch_mask[:, None, None, :])
-      if segment_ids is not None:
-        segment_mask = make_segment_mask(segment_ids)
-        attn_mask = attn_mask & segment_mask
+      if precomputed_attn_mask is not None:
+        attn_mask = precomputed_attn_mask
+      else:
+        if self.causal_attention:
+          attn_mask = make_attn_mask(
+            query_length=n_patches,
+            num_all_masked_kv=None,
+            causal=True,
+          ) & (~patch_mask[:, None, None, :])
+        else:
+          attn_mask = (~patch_mask[:, None, None, :]).expand(
+            batch_size, 1, n_patches, n_patches
+          )
+        if segment_ids is not None:
+          attn_mask = attn_mask & make_segment_mask(segment_ids)
+      use_unmasked_kernel = is_fully_unmasked and segment_ids is None
 
     # Transpose for attention: (b, n, h, d) -> (b, h, n, d)
     query = query.transpose(1, 2)
@@ -353,36 +461,35 @@ class MultiHeadAttention(nn.Module):
         # MEA=True equivalent: Flax passes Q*√d with rescale_logits=False
         # → no internal division → net scale = √d.
         attn_scale = math.sqrt(self.head_dim)
-      x = F.scaled_dot_product_attention(
-        query,
-        key,
-        value,
-        attn_mask=attn_mask.expand(-1, self.num_heads, -1, -1),
-        scale=attn_scale,
-      )
-    else:
-      # --- Manual attention path ---
-      # Convert mask: True=attend -> 0.0, False=mask -> -1e9 (matching Flax
-      # MEA bias).
-      float_mask = torch.where(
-        attn_mask.expand(-1, self.num_heads, -1, -1),
-        torch.tensor(0.0, device=device),
-        torch.tensor(-1e9, device=device),
-      )
-      if self.rescale_logits:
-        # MEA=False equivalent: Q*√d then divide by √d → net scale = 1.0.
-        # Flax nn.dot_product_attention receives Q*√d and divides by √d
-        # internally, so the pre-multiplication and rescaling cancel out.
-        query = query * math.sqrt(self.head_dim)
-        attn_logits = (
-          torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(self.head_dim)
-          + float_mask
+      if use_unmasked_kernel:
+        x = F.scaled_dot_product_attention(
+          query,
+          key,
+          value,
+          is_causal=self.causal_attention,
+          scale=attn_scale,
         )
       else:
-        # MEA=True equivalent: Q*√d, no internal division → net scale = √d.
-        # Matches Flax memory_efficient_attention(rescale_logits=False).
-        query = query * math.sqrt(self.head_dim)
-        attn_logits = torch.matmul(query, key.transpose(-2, -1)) + float_mask
+        x = F.scaled_dot_product_attention(
+          query,
+          key,
+          value,
+          attn_mask=attn_mask,
+          scale=attn_scale,
+        )
+    else:
+      # --- Manual attention path ---
+      attn_logits = torch.matmul(query, key.transpose(-2, -1))
+      mask_bias = max(-1e9, torch.finfo(attn_logits.dtype).min)
+      if use_unmasked_kernel and self.causal_attention:
+        causal_mask = torch.ones(
+          (n_patches, n_patches), dtype=torch.bool, device=device
+        ).triu(diagonal=1)
+        attn_logits = attn_logits.masked_fill(causal_mask, mask_bias)
+      elif not use_unmasked_kernel:
+        # Convert mask: True=attend -> keep, False=mask -> -1e9 (or dtype min
+        # for float16, matching Flax MEA bias) with broadcasting over heads.
+        attn_logits = attn_logits.masked_fill(~attn_mask, mask_bias)
       attn_weights = F.softmax(attn_logits, dim=-1)
       x = torch.matmul(attn_weights.to(value.dtype), value)
 
@@ -494,6 +601,12 @@ class MixingTransformer(nn.Module):
     segment_pos: torch.Tensor | None = None,
     decode_cache: util.DecodeCache | None = None,
     var_segment_pos: torch.Tensor | None = None,
+    *,
+    seq_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    seq_attn_mask: torch.Tensor | None = None,
+    var_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    var_attn_mask: torch.Tensor | None = None,
+    is_fully_unmasked: bool = False,
   ) -> tuple[torch.Tensor, util.DecodeCache | None, torch.Tensor]:
     """Forward pass.
 
@@ -504,6 +617,11 @@ class MixingTransformer(nn.Module):
       segment_pos: Shape (b, n). Optional.
       decode_cache: Optional KV cache.
       var_segment_pos: Shape (b*n, v). Optional variate positions.
+      seq_cos_sin: Optional hoisted (cos, sin) tables for sequence RoPE.
+      seq_attn_mask: Optional hoisted sequence attention mask.
+      var_cos_sin: Optional hoisted (cos, sin) tables for variate RoPE.
+      var_attn_mask: Optional hoisted variate attention mask.
+      is_fully_unmasked: Whether patch_mask is known to be all False.
 
     Returns:
       (output_embeddings, updated_cache, seq_attn_mask).
@@ -523,7 +641,7 @@ class MixingTransformer(nn.Module):
       seq_seg_ids_flat = seg_ids_bvn.reshape(b * v, n)
 
     seq_seg_pos_flat = None
-    if segment_pos is not None:
+    if segment_pos is not None and seq_cos_sin is None:
       seg_pos_bvn = segment_pos.unsqueeze(1).expand(b, v, n)
       seq_seg_pos_flat = seg_pos_bvn.reshape(b * v, n)
 
@@ -533,6 +651,9 @@ class MixingTransformer(nn.Module):
       segment_pos=seq_seg_pos_flat,
       decode_cache=decode_cache,
       patch_mask=patch_mask_flat,
+      precomputed_cos_sin=seq_cos_sin,
+      precomputed_attn_mask=seq_attn_mask,
+      is_fully_unmasked=is_fully_unmasked,
     )
     seq_attn_out = seq_attn_out_flat.view(b, v, n, d)
     h1 = self.post_seq_attn_ln(seq_attn_out) + input_embeddings
@@ -553,13 +674,19 @@ class MixingTransformer(nn.Module):
 
       var_attn_out_flat, _, _ = self.var_attn(
         var_attn_in_flat,
-        segment_pos=var_segment_pos,
+        segment_pos=None if var_cos_sin is not None else var_segment_pos,
         decode_cache=None,
         patch_mask=var_patch_mask,
+        precomputed_cos_sin=var_cos_sin,
+        precomputed_attn_mask=var_attn_mask,
+        is_fully_unmasked=is_fully_unmasked,
       )
-      # (b*n, v, d) -> (b, n, v, d) -> (b, v, n, d)
-      var_attn_out = var_attn_out_flat.view(b, n, v, d).permute(0, 2, 1, 3)
-      h2 = self.post_var_attn_ln(var_attn_out) + h1
+      # Apply post_var_attn_ln on contiguous (b, n, v, d) before permuting back
+      # to (b, v, n, d) so RMSNorm reads contiguous rows along d.
+      var_attn_out = self.post_var_attn_ln(
+        var_attn_out_flat.view(b, n, v, d)
+      ).permute(0, 2, 1, 3)
+      h2 = var_attn_out + h1
     else:
       h2 = h1
 
@@ -612,8 +739,98 @@ class StackedMixingTransformer(nn.Module):
     Returns:
       (output_embeddings, updated_caches, attn_masks).
     """
+    num_layers = len(self.layers)
     if decode_cache is None:
-      decode_cache = [None] * len(self.layers)  # pyrefly: ignore[bad-assignment]
+      decode_cache = [None] * num_layers  # pyrefly: ignore[bad-assignment]
+      has_any_cache = False
+    else:
+      has_any_cache = any(c is not None for c in decode_cache)
+
+    seq_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    seq_attn_mask: torch.Tensor | None = None
+    var_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    var_attn_mask: torch.Tensor | None = None
+    is_fully_unmasked = False
+
+    if num_layers > 0 and not has_any_cache:
+      b, v, n, _ = input_embeddings.shape
+      device = input_embeddings.device
+      first_layer = self.layers[0]
+      is_fully_unmasked = not bool(patch_mask.any())
+
+      # Hoist sequence attention mask once across all layers.
+      causal_seq = first_layer.seq_attn.causal_attention
+      same_causal = all(
+        layer.seq_attn.causal_attention == causal_seq for layer in self.layers
+      )
+      if same_causal:
+        if is_fully_unmasked:
+          if causal_seq:
+            seq_attn_mask = torch.tril(
+              torch.ones((1, 1, n, n), dtype=torch.bool, device=device)
+            ).expand(b * v, 1, n, n)
+          else:
+            seq_attn_mask = torch.ones(
+              (1, 1, n, n), dtype=torch.bool, device=device
+            ).expand(b * v, 1, n, n)
+        else:
+          seq_patch_mask_flat = patch_mask.reshape(b * v, n)
+          if causal_seq:
+            seq_attn_mask = make_attn_mask(
+              query_length=n,
+              num_all_masked_kv=None,
+              causal=True,
+            ) & (~seq_patch_mask_flat[:, None, None, :])
+          else:
+            seq_attn_mask = (~seq_patch_mask_flat[:, None, None, :]).expand(
+              b * v, 1, n, n
+            )
+        if segment_ids is not None:
+          seq_seg_ids_flat = (
+            segment_ids.unsqueeze(1).expand(b, v, n).reshape(b * v, n)
+          )
+          seq_attn_mask = seq_attn_mask & make_segment_mask(seq_seg_ids_flat)
+
+      # Hoist sequence RoPE (cos, sin) once across all layers.
+      seq_rope0 = first_layer.seq_attn.rotary_position_embedding
+      if seq_rope0 is not None and all(
+        layer.seq_attn.rotary_position_embedding is not None
+        and layer.seq_attn.head_dim == first_layer.seq_attn.head_dim
+        for layer in self.layers
+      ):
+        if segment_pos is not None:
+          seq_pos = segment_pos.unsqueeze(1).expand(b, v, n).reshape(b * v, n)
+        else:
+          seq_pos = torch.arange(n, device=device, dtype=torch.float32).unsqueeze(0)
+        seq_cos_sin = seq_rope0.compute_cos_sin(seq_pos, rank=4)
+
+      # Hoist variate attention mask and RoPE once across all layers when v > 1.
+      if (
+        first_layer.use_variate_attention
+        and v > 1
+        and all(layer.use_variate_attention for layer in self.layers)
+      ):
+        if is_fully_unmasked:
+          var_attn_mask = torch.ones(
+            (1, 1, v, v), dtype=torch.bool, device=device
+          ).expand(b * n, 1, v, v)
+        else:
+          var_patch_mask = patch_mask.permute(0, 2, 1).reshape(b * n, v)
+          var_attn_mask = (~var_patch_mask[:, None, None, :]).expand(
+            b * n, 1, v, v
+          )
+        var_rope0 = first_layer.var_attn.rotary_position_embedding
+        if var_rope0 is not None and all(
+          layer.var_attn.rotary_position_embedding is not None
+          and layer.var_attn.head_dim == first_layer.var_attn.head_dim
+          for layer in self.layers
+        ):
+          var_pos = (
+            var_segment_pos
+            if var_segment_pos is not None
+            else torch.arange(v, device=device, dtype=torch.float32).unsqueeze(0)
+          )
+          var_cos_sin = var_rope0.compute_cos_sin(var_pos, rank=4)
 
     output = input_embeddings
     new_caches = []
@@ -627,6 +844,11 @@ class StackedMixingTransformer(nn.Module):
         segment_pos,
         decode_cache[i],  # pyrefly: ignore[unsupported-operation]
         var_segment_pos,
+        seq_cos_sin=seq_cos_sin,
+        seq_attn_mask=seq_attn_mask,
+        var_cos_sin=var_cos_sin,
+        var_attn_mask=var_attn_mask,
+        is_fully_unmasked=is_fully_unmasked,
       )
       new_caches.append(layer_cache)
       attn_masks.append(layer_mask)

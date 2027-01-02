@@ -176,6 +176,16 @@ class NormalizationTest(unittest.TestCase):
       y.detach().numpy(), (x * expected_scale).numpy(), atol=1e-4
     )
 
+  def test_per_dim_scale_factor_single_pass(self):
+    num_dims = 16
+    mod = torch_norm.PerDimScale(num_dims=num_dims)
+    with torch.no_grad():
+      mod.per_dim_scale.copy_(torch.linspace(-1.0, 1.0, num_dims))
+    x = torch.randn(2, 4, 3, num_dims)
+    actual = mod(x)
+    expected = x * mod.scale_factor()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
 
 class ResidualBlockTest(unittest.TestCase):
   """Tests ResidualBlock."""

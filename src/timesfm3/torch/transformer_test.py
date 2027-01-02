@@ -72,6 +72,44 @@ class RotaryEmbeddingTest(unittest.TestCase):
     out = rope(x, position=positions)
     self.assertEqual(out.shape, (2, 4, 16))
 
+  def test_rope_inference_and_precomputed_cos_sin_match_grad_path(self):
+    torch.manual_seed(0)
+    rope = torch_trans.RotaryPositionalEmbedding(embedding_dims=16)
+    positions = torch.tensor([[0, 1, 2, 3], [2, 3, 4, 5]], dtype=torch.int32)
+    for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+      with self.subTest(dtype=dtype):
+        x = torch.randn(2, 4, 2, 16, dtype=dtype)
+        expected = rope(x, position=positions)
+        with torch.no_grad():
+          actual_grad_off = rope(x, position=positions)
+          cos_sin = rope.compute_cos_sin(positions, rank=4)
+          actual_precomputed = rope(x, cos_sin=cos_sin)
+        tol = 1e-6 if dtype in (torch.float32, torch.float64) else 0.0
+        torch.testing.assert_close(
+          actual_grad_off, expected, rtol=tol, atol=tol
+        )
+        torch.testing.assert_close(
+          actual_precomputed, expected, rtol=tol, atol=tol
+        )
+
+  def test_make_attn_mask_non_causal_bounds_unwritten_cache_slots(self):
+    num_masked = torch.tensor([1, 0], dtype=torch.int32)
+    offset = torch.tensor([2, 1], dtype=torch.int32)
+    mask = torch_trans.make_attn_mask(
+      query_length=2,
+      num_all_masked_kv=num_masked,
+      query_index_offset=offset,
+      kv_length=8,
+      causal=False,
+    )
+    self.assertEqual(mask.shape, (2, 1, 2, 8))
+    # Batch 0: valid KV indices are [1, 4) -> slots 0 and 4..7 must be False.
+    expected_b0 = torch.tensor([False, True, True, True, False, False, False, False])
+    # Batch 1: valid KV indices are [0, 3) -> slots 3..7 must be False.
+    expected_b1 = torch.tensor([True, True, True, False, False, False, False, False])
+    torch.testing.assert_close(mask[0, 0, 0], expected_b0)
+    torch.testing.assert_close(mask[1, 0, 0], expected_b1)
+
 
 class MultiHeadAttentionTest(unittest.TestCase):
   def test_mha_forward_and_cache(self):
@@ -286,6 +324,53 @@ class StackedMixingTransformerTest(unittest.TestCase):
 
     out, _, _ = stack(inputs, patch_mask=patch_mask)
     self.assertEqual(out.shape, (b, v, n, d))
+
+  def test_stacked_hoisted_path_matches_layer_by_layer_reference(self):
+    for use_sdpa in (True, False):
+      for use_rope_var in (False, True):
+        for v in (1, 4):
+          for masked in (False, True):
+            with self.subTest(
+              use_sdpa=use_sdpa, use_rope_var=use_rope_var, v=v, masked=masked
+            ):
+              torch.manual_seed(0)
+              sub_cfg = configs.TransformerConfig(
+                model_dims=32,
+                hidden_dims=32,
+                num_heads=4,
+                attention_norm="rms",
+                feedforward_norm="rms",
+                qk_norm="rms",
+                use_rope_seq=True,
+                use_rope_var=use_rope_var,
+                use_bias=False,
+                ff_activation="relu",
+                deterministic=True,
+                use_sdpa=use_sdpa,
+              )
+              stack_cfg = configs.StackedTransformersConfig(
+                num_layers=3, use_remat=False, transformer=sub_cfg
+              )
+              stack = torch_trans.StackedMixingTransformer(
+                config=stack_cfg, use_variate_attention=True
+              )
+              stack.eval()
+              b, n, d = 2, 6, 32
+              x = torch.randn(b, v, n, d)
+              patch_mask = torch.zeros(b, v, n, dtype=torch.bool)
+              if masked:
+                patch_mask[0, :, :2] = True
+              with torch.no_grad():
+                hoisted_out, _, hoisted_masks = stack(x, patch_mask=patch_mask)
+                # Reference: invoke each layer directly without cross-layer hoisting.
+                ref_out = x
+                ref_masks = []
+                for layer in stack.layers:
+                  ref_out, _, ref_mask = layer(ref_out, patch_mask)
+                  ref_masks.append(ref_mask)
+              torch.testing.assert_close(hoisted_out, ref_out, rtol=1e-5, atol=1e-5)
+              for hm, rm in zip(hoisted_masks, ref_masks):
+                torch.testing.assert_close(hm, rm)
 
 
 if __name__ == "__main__":
