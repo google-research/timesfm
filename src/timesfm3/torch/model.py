@@ -195,6 +195,9 @@ class TimesFM3Torch(
     patch_is_target: torch.Tensor,
     freeze_after: int | None = None,
     patch_cpm_mask: torch.Tensor | None = None,
+    *,
+    all_targets: bool = False,
+    num_target_variates: int | None = None,
   ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -211,6 +214,12 @@ class TimesFM3Torch(
       freeze_after: Optional patch index after which running stats freeze.
       patch_cpm_mask: (b, n) bool or None. If given, target variates at True
         positions are additionally masked (used for horizon CPM masking).
+      all_targets: When True, all variates are known to have patch_is_target
+        fully True (no past-future covariates), skipping dead future-covariate
+        rolling and RevIN.
+      num_target_variates: Optional count of leading variates that are targets
+        (patch_is_target=True), so only trailing past-future covariate variates
+        are rolled and RevIN-normalized.
 
     Returns:
       (resblock_input, resblock_output, patch_mask, (running_mean, running_std),
@@ -233,26 +242,60 @@ class TimesFM3Torch(
       cpm_target_only = cpm_bvnp & patch_is_target.unsqueeze(-1)
       masks = masks | cpm_target_only
 
-    values_bvnp = util.revin(values, running_mean, running_std, reverse=False)
-    values_bvnp = torch.where(masks, 0.0, values_bvnp)
+    b, v, n, p = values.shape
+    o = self.rolls * p
+    total_dim = p + o
 
-    # Roll values to get future covariate patches
-    values_fcov, wrap_mask = util.get_output_patch_via_roll(values, self.rolls)
-    values_fcov = util.revin(values_fcov, running_mean, running_std, reverse=False)
+    # Assemble [values_bvnp, values_fcov, masks_float, masks_fcov_float]
+    # directly in one buffer to avoid intermediate torch.cat allocations and
+    # skip future-covariate roll+RevIN for target/past-only variates where
+    # masks_fcov is identically True.
+    resblock_input = values.new_empty((b, v, n, 2 * total_dim))
+    if not torch.is_grad_enabled():
+      val_slot = resblock_input[:, :, :, :p]
+      val_slot.copy_(values)
+      val_slot.sub_(running_mean.unsqueeze(-1)).div_(
+        util._make_safe_for_division(running_std).unsqueeze(-1)
+      )
+      val_slot.masked_fill_(masks, 0.0)
+    else:
+      values_bvnp = util.revin(values, running_mean, running_std, reverse=False)
+      resblock_input[:, :, :, :p] = torch.where(masks, 0.0, values_bvnp)
+    resblock_input[:, :, :, total_dim : total_dim + p].copy_(masks)
 
-    # Roll the (CPM-modified) masks for future covariate masking.
-    masks_fcov_raw, _ = util.get_output_patch_via_roll(masks, self.rolls)
-    masks_fcov = masks_fcov_raw | patch_is_target.unsqueeze(-1) | wrap_mask
-    values_fcov = torch.where(masks_fcov, 0.0, values_fcov)
+    if all_targets:
+      resblock_input[:, :, :, p:total_dim] = 0.0
+      resblock_input[:, :, :, total_dim + p :] = 1.0
+      patch_mask_bvn = masks.all(dim=3)
+    else:
+      split_v = num_target_variates if num_target_variates is not None else 0
+      if split_v > 0:
+        resblock_input[:, :split_v, :, p:total_dim] = 0.0
+        resblock_input[:, :split_v, :, total_dim + p :] = 1.0
+      if split_v < v:
+        cov_vals = values[:, split_v:, :, :]
+        cov_masks = masks[:, split_v:, :, :]
+        cov_mean = running_mean[:, split_v:, :]
+        cov_std = running_std[:, split_v:, :]
+        values_fcov, wrap_mask = util.get_output_patch_via_roll(cov_vals, self.rolls)
+        values_fcov = util.revin(values_fcov, cov_mean, cov_std, reverse=False)
+        masks_fcov_raw, _ = util.get_output_patch_via_roll(cov_masks, self.rolls)
+        masks_fcov = masks_fcov_raw | patch_is_target[:, split_v:, :].unsqueeze(
+          -1
+        ) | wrap_mask
+        values_fcov = torch.where(masks_fcov, 0.0, values_fcov)
+        resblock_input[:, split_v:, :, p:total_dim] = values_fcov
+        resblock_input[:, split_v:, :, total_dim + p :] = masks_fcov.to(values.dtype)
+        patch_mask_bvn = torch.ones((b, v, n), dtype=torch.bool, device=values.device)
+        patch_mask_bvn[:, split_v:, :] = torch.cat([cov_masks, masks_fcov], dim=-1).all(
+          dim=3
+        )
+        if split_v > 0:
+          patch_mask_bvn[:, :split_v, :] = masks[:, :split_v, :].all(dim=3)
+      else:
+        patch_mask_bvn = masks.all(dim=3)
 
-    values_cat = torch.cat([values_bvnp, values_fcov], dim=-1)
-    masks_cat = torch.cat([masks, masks_fcov], dim=-1)
-
-    resblock_input = torch.cat([values_cat, masks_cat.float()], dim=-1)
     resblock_output = self.pre_transformer_resblock(resblock_input)
-
-    # Patch mask: a patch is fully masked if ALL points are masked
-    patch_mask_bvn = masks_cat.all(dim=3)
 
     return (
       resblock_input,
@@ -268,6 +311,11 @@ class TimesFM3Torch(
     freeze_after: int | None = None,
     patch_cpm_mask: torch.Tensor | None = None,
     return_aux_outputs: bool = False,
+    *,
+    _all_targets: bool = False,
+    _num_target_variates: int | None = None,
+    _output_patch_start: int | None = None,
+    _output_patch_step: int = 1,
   ) -> dict[str, Any]:
     """Full-sequence forward pass (equivalent to Flax __call__).
 
@@ -307,6 +355,8 @@ class TimesFM3Torch(
       patch_is_target,
       freeze_after=freeze_after,
       patch_cpm_mask=patch_cpm_mask,
+      all_targets=_all_targets,
+      num_target_variates=_num_target_variates,
     )
 
     # Transformer
@@ -320,34 +370,57 @@ class TimesFM3Torch(
       effective_patch_mask,
     )
 
-    # Output head
-    raw_logits = self.output_head(transformer_output)
+    # Output head: in decode() with return_aux_outputs=False, only forecast
+    # (and CPM) patches from _output_patch_start onward are consumed.
     revin_mean, revin_std = revin_stats
+    if _output_patch_start is not None:
+      head_input = transformer_output[
+        :, :, _output_patch_start::_output_patch_step, :
+      ]
+      raw_logits = self.output_head(head_input)
+      n_out = head_input.shape[2]
+      head_mean = revin_mean[:, :, _output_patch_start::_output_patch_step]
+      head_std = revin_std[:, :, _output_patch_start::_output_patch_step]
+    else:
+      raw_logits = self.output_head(transformer_output)
+      n_out = transformer_output.shape[2]
+      head_mean = revin_mean
+      head_std = revin_std
 
     if self.use_iterative_cpm_revin and patch_cpm_mask is not None:
+      cpm_mask_in = (
+        patch_cpm_mask[:, _output_patch_start::_output_patch_step]
+        if _output_patch_start is not None
+        else patch_cpm_mask
+      )
+      running_n_in = (
+        running_n[:, :, _output_patch_start::_output_patch_step]
+        if _output_patch_start is not None
+        else running_n
+      )
       refined_mu, refined_sigma = cpm_revin_refine_lib.cpm_iterative_revin_refine(
         raw_logits,
-        revin_n=running_n,
-        revin_mu=revin_mean,
-        revin_sigma=revin_std,
-        patch_cpm_mask=patch_cpm_mask,
+        revin_n=running_n_in,
+        revin_mu=head_mean,
+        revin_sigma=head_std,
+        patch_cpm_mask=cpm_mask_in,
         median_q_idx=self.num_quantiles // 2,
         rolls=self.rolls,
         patch_len=self.input_patch_len,
         num_quantiles=self.num_quantiles,
         value_clip=self.value_clip,
       )
-      cpm_bvn = patch_cpm_mask.unsqueeze(1)  # (b, 1, n)
-      revin_mean = torch.where(cpm_bvn, refined_mu, revin_mean)
-      revin_std = torch.where(cpm_bvn, refined_sigma, revin_std)
+      cpm_bvn = cpm_mask_in.unsqueeze(1)  # (b, 1, n_out)
+      head_mean = torch.where(cpm_bvn, refined_mu, head_mean)
+      head_std = torch.where(cpm_bvn, refined_sigma, head_std)
 
-    revin_logits = util.revin(raw_logits, revin_mean, revin_std, reverse=True)
+    revin_logits = util.revin(raw_logits, head_mean, head_std, reverse=True)
     clipped_logits = torch.clamp(revin_logits, -self.value_clip, self.value_clip)
 
-    # Reshape: (b, v, n, o*q) -> (b, v, n, o, q)
-    b, v, n_patches = clipped_logits.shape[:3]
+    # Reshape: (b, v, n_out, o*q) -> (b, v, n_out, o, q)
+    b, v = clipped_logits.shape[:2]
     final_logits = clipped_logits.view(
-      b, v, n_patches, self.output_patch_len, self.num_quantiles
+      b, v, n_out, self.output_patch_len, self.num_quantiles
     )
 
     outputs = {"logits": final_logits, "revin_stats": revin_stats}
@@ -431,6 +504,7 @@ class TimesFM3Torch(
         mask[:, :ctx_padding] = True
 
     # 2. Pad horizon
+    num_forecast_patches = 0
     if self.use_stitching:
       extract_len = self._stitching_extract_len
       overlap = extract_len - self.input_patch_len
@@ -476,10 +550,9 @@ class TimesFM3Torch(
 
       valid = ~ctx_masks
       n_v = valid.float().sum(dim=-1, keepdim=True)
-      sum_t = torch.where(valid, t_ctx_bvc_normalized, 0.0).sum(dim=-1, keepdim=True)
-      sum_t2 = torch.where(valid, t_ctx_bvc_normalized**2, 0.0).sum(
-        dim=-1, keepdim=True
-      )
+      t_ctx_masked = torch.where(valid, t_ctx_bvc_normalized, 0.0)
+      sum_t = t_ctx_masked.sum(dim=-1, keepdim=True)
+      sum_t2 = (t_ctx_masked * t_ctx_masked).sum(dim=-1, keepdim=True)
       sum_y = torch.where(valid, ctx_vals, 0.0).sum(dim=-1, keepdim=True)
       sum_ty = torch.where(valid, t_ctx_bvc_normalized * ctx_vals, 0.0).sum(
         dim=-1, keepdim=True
@@ -521,28 +594,17 @@ class TimesFM3Torch(
         (batch_size, num_variates, 1), dtype=torch.bool, device=device
       )
 
-    ctx_vals = torch.where(ctx_masks, 0.0, ctx_vals)
+    num_pred = num_target + num_past_only
+    num_variates = ctx_vals.shape[1]
+    all_vals = ctx_vals.new_zeros((batch_size, num_variates, context + padded_horizon))
+    all_vals[:, :, :context] = torch.where(ctx_masks, 0.0, ctx_vals)
 
-    all_hor_vals = [
-      torch.zeros(batch_size, num_target, padded_horizon, device=device),
-      torch.zeros(batch_size, num_past_only, padded_horizon, device=device),
-    ]
-    all_hor_masks = [
-      torch.ones(
-        batch_size,
-        num_target,
-        padded_horizon,
-        dtype=torch.bool,
-        device=device,
-      ),
-      torch.ones(
-        batch_size,
-        num_past_only,
-        padded_horizon,
-        dtype=torch.bool,
-        device=device,
-      ),
-    ]
+    all_masks = torch.ones(
+      (batch_size, num_variates, context + padded_horizon),
+      dtype=torch.bool,
+      device=device,
+    )
+    all_masks[:, :, :context] = ctx_masks
 
     if past_future_covariates is not None:
       if past_future_mask is None:
@@ -550,9 +612,9 @@ class TimesFM3Torch(
       pf_future_vals = past_future_covariates[..., context : context + horizon]
       pf_future_masks = past_future_mask[..., context : context + horizon]
       if self.use_linear_detrending:
-        m_pf = m_trend[:, num_target + num_past_only :, :]
-        c_pf = c_trend[:, num_target + num_past_only :, :]
-        apply_detrend_pf = apply_detrend[:, num_target + num_past_only :, :]
+        m_pf = m_trend[:, num_pred:, :]
+        c_pf = c_trend[:, num_pred:, :]
+        apply_detrend_pf = apply_detrend[:, num_pred:, :]
         t_hor_pf = torch.arange(1, horizon + 1, dtype=torch.float32, device=device)[
           None, None, :
         ]
@@ -561,28 +623,17 @@ class TimesFM3Torch(
         pf_future_vals = torch.where(
           apply_detrend_pf, pf_future_vals - pf_trend_hor, pf_future_vals
         )
-      pf_future_vals = torch.where(pf_future_masks, 0.0, pf_future_vals)
-      if hor_padding > 0:
-        pf_future_vals = torch.nn.functional.pad(pf_future_vals, (0, hor_padding))
-        pf_future_masks = torch.nn.functional.pad(
-          pf_future_masks, (0, hor_padding), value=True
-        )
-      all_hor_vals.append(pf_future_vals)
-      all_hor_masks.append(pf_future_masks)
+      all_vals[:, num_pred:, context : context + horizon] = torch.where(
+        pf_future_masks, 0.0, pf_future_vals
+      )
+      all_masks[:, num_pred:, context : context + horizon] = pf_future_masks
 
-    hor_vals = torch.cat(all_hor_vals, dim=1)
-    hor_masks = torch.cat(all_hor_masks, dim=1)
-
-    all_vals = torch.cat([ctx_vals, hor_vals], dim=-1)
-    all_masks = torch.cat([ctx_masks, hor_masks], dim=-1)
-
-    num_variates = all_vals.shape[1]
     patch_is_target = torch.zeros(
       (batch_size, num_variates, num_context_patches + num_horizon_patches),
       dtype=torch.bool,
       device=device,
     )
-    patch_is_target[:, : num_target + num_past_only, :] = True
+    patch_is_target[:, :num_pred, :] = True
 
     # Reshape values & masks to patched shape (b, v, n, p)
     values_bvnp = all_vals.reshape(batch_size, num_variates, -1, self.input_patch_len)
@@ -602,34 +653,57 @@ class TimesFM3Torch(
     horizon_cpm_mask[:, num_context_patches:] = True
 
     freeze_after = num_context_patches - 1 if self.use_frozen_running_stats else None
+    all_targets = past_future_covariates is None
+    num_target_variates = None if all_targets else num_pred
+
+    if return_aux_outputs:
+      output_patch_start = None
+      output_patch_step = 1
+    elif self.use_stitching or self.use_iterative_cpm_revin:
+      output_patch_start = num_context_patches - 1
+      output_patch_step = 1
+    else:
+      output_patch_start = num_context_patches - 1
+      output_patch_step = self.rolls
+
     forward_out = self.forward(
       inputs,
       freeze_after=freeze_after,
       patch_cpm_mask=horizon_cpm_mask,
       return_aux_outputs=return_aux_outputs,
+      _all_targets=all_targets,
+      _num_target_variates=num_target_variates,
+      _output_patch_start=output_patch_start,
+      _output_patch_step=output_patch_step,
     )
-    logits = forward_out["logits"]  # (b, v, n, output_patch_len, num_quantiles)
+    logits = forward_out["logits"]  # (b, v, n_out, output_patch_len, num_quantiles)
 
     if self.use_stitching:
-      extract_len = self._stitching_extract_len
-      overlap = extract_len - self.input_patch_len
-      num_forecast_patches = max(
-        math.ceil((horizon - overlap) / self.input_patch_len), 1
-      )
-      forecast_indices = torch.arange(num_forecast_patches, device=device) + (
-        num_context_patches - 1
-      )
-      patch_preds = logits[:, :, forecast_indices, :extract_len, :]
+      if output_patch_start is not None:
+        patch_preds = logits[:, :, :num_forecast_patches, :extract_len, :]
+      else:
+        patch_preds = logits[
+          :,
+          :,
+          num_context_patches - 1 : num_context_patches - 1 + num_forecast_patches,
+          :extract_len,
+          :,
+        ]
       horizon_logits = util.stitch_patches(
         patch_preds,
         self.input_patch_len,
       )[:, :, :horizon, :]
     else:
-      num_forecast_chunks = padded_horizon // self.output_patch_len
-      forecast_indices = torch.arange(
-        num_forecast_chunks, device=device
-      ) * self.rolls + (num_context_patches - 1)
-      forecast_logits = logits[:, :, forecast_indices, :, :]
+      if output_patch_start is not None and output_patch_step == self.rolls:
+        forecast_logits = logits
+      elif output_patch_start is not None:
+        forecast_logits = logits[:, :, :: self.rolls, :, :]
+      else:
+        num_forecast_chunks = padded_horizon // self.output_patch_len
+        forecast_indices = torch.arange(
+          num_forecast_chunks, device=device
+        ) * self.rolls + (num_context_patches - 1)
+        forecast_logits = logits[:, :, forecast_indices, :, :]
       horizon_logits = forecast_logits.reshape(
         batch_size, num_variates, -1, self.num_quantiles
       )[:, :, :horizon, :]

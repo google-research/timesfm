@@ -239,8 +239,12 @@ def revin(
     raise ValueError(f"Unsupported shapes for x and mu: {x.shape}, {mu.shape}.")
   safe_sigma = _make_safe_for_division(sigma)
   if reverse:
+    if not torch.is_grad_enabled():
+      return x.mul(safe_sigma).add_(mu)
     return x * safe_sigma + mu
   else:
+    if not torch.is_grad_enabled():
+      return (x - mu).div_(safe_sigma)
     return (x - mu) / safe_sigma
 
 
@@ -270,11 +274,16 @@ def get_output_patch_via_roll(
   )[None, :]
   result = x[:, :, future_patch.remainder(n), :].reshape(b, v, n, rolls * p)
 
-  # Build wrap-around mask
-  patch_idx = torch.arange(n, device=device)
-  point_idx = torch.arange(rolls * p, device=device)
-  source_patch = patch_idx[:, None] + 1 + point_idx[None, :] // p
-  wrap_mask = (source_patch >= n).unsqueeze(0).unsqueeze(0)
+  # Derive wrap-around mask directly from future_patch without expanding to
+  # point resolution or performing integer division.
+  wrap_mask = (
+    (future_patch >= n)
+    .unsqueeze(0)
+    .unsqueeze(0)
+    .unsqueeze(-1)
+    .expand(1, 1, n, rolls, p)
+    .reshape(1, 1, n, rolls * p)
+  )
 
   return result, wrap_mask
 
