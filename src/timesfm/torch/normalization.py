@@ -38,8 +38,20 @@ class RMSNorm(nn.Module):
     self.num_features = num_features
     self.epsilon = epsilon
 
-  def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-    var = torch.mean(torch.square(inputs), dim=-1, keepdim=True)
+  def forward(
+    self,
+    inputs: torch.Tensor,
+    *,
+    scale: torch.Tensor | None = None,
+  ) -> torch.Tensor:
+    var = torch.mean(inputs.square(), dim=-1, keepdim=True)
+    eff_scale = self.scale if scale is None else self.scale * scale
     normed_inputs = inputs * torch.rsqrt(var + self.epsilon)
-    normed_inputs = normed_inputs * self.scale
-    return normed_inputs
+    if (
+        not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and normed_inputs.dtype == eff_scale.dtype
+    ):
+      normed_inputs.mul_(eff_scale)
+      return normed_inputs
+    return normed_inputs * eff_scale
